@@ -13,7 +13,7 @@ import httpx
 import redis
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import FileResponse
-from sqlalchemy import desc, func, select, cast, String, or_
+from sqlalchemy import case, desc, func, select, cast, String, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.auth import require_admin, require_reader
@@ -54,6 +54,15 @@ def _append_note(existing: Optional[str], new_note: str) -> str:
 
 def _get_optional_attr(obj, attr: str, default=None):
     return getattr(obj, attr, default)
+
+
+_SEV_RANK = case(
+    (M.CVE.severity == "CRITICAL", 4),
+    (M.CVE.severity == "HIGH", 3),
+    (M.CVE.severity == "MEDIUM", 2),
+    (M.CVE.severity == "LOW", 1),
+    else_=0,
+)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -506,6 +515,12 @@ async def grouped_alerts(
     severity: Optional[str] = None,
     min_score: Optional[float] = Query(None, ge=0, le=1),
     kev_only: Optional[bool] = None,
+    client_id: Optional[str] = None,
+    match_method: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    sort_by: Optional[str] = Query(None),
+    sort_dir: Optional[str] = Query("desc"),
     _: M.User = Depends(require_reader),
     db: AsyncSession = Depends(get_db),
 ):
@@ -528,6 +543,24 @@ async def grouped_alerts(
 
     if kev_only is not None:
         q = q.where(M.CVE.is_kev == kev_only)
+
+    if client_id:
+        q = q.where(M.Alert.client_id == client_id)
+
+    if match_method:
+        q = q.where(M.Alert.match_method == match_method)
+
+    if date_from:
+        try:
+            q = q.where(M.Alert.created_at >= datetime.fromisoformat(date_from))
+        except ValueError:
+            pass
+
+    if date_to:
+        try:
+            q = q.where(M.Alert.created_at <= datetime.fromisoformat(date_to))
+        except ValueError:
+            pass
 
     if search:
         like = f"%{search.strip()}%"
@@ -567,10 +600,16 @@ async def grouped_alerts(
                     "approved": 0,
                     "rejected": 0,
                 },
+                "latest_alert_at": None,
                 "alerts": [],
             }
 
         groups[key]["counts"][alert.status] = groups[key]["counts"].get(alert.status, 0) + 1
+
+        if alert.created_at:
+            cur = groups[key]["latest_alert_at"]
+            if cur is None or alert.created_at > cur:
+                groups[key]["latest_alert_at"] = alert.created_at
 
         groups[key]["alerts"].append(
             {
@@ -605,13 +644,26 @@ async def grouped_alerts(
         )
 
     grouped = list(groups.values())
-    grouped.sort(
-        key=lambda item: (
-            item["counts"].get("pending", 0),
-            item.get("priority_score") or 0,
-        ),
-        reverse=True,
-    )
+
+    _SEV_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
+    _asc = (sort_dir or "desc").lower() == "asc"
+
+    if sort_by == "severity":
+        grouped.sort(key=lambda g: _SEV_ORDER.get(g["severity"], 0), reverse=not _asc)
+    elif sort_by == "cvss":
+        grouped.sort(key=lambda g: g.get("cvss_score") or 0, reverse=not _asc)
+    elif sort_by == "date":
+        grouped.sort(key=lambda g: g["latest_alert_at"] or datetime.min, reverse=not _asc)
+    elif sort_by == "pending":
+        grouped.sort(key=lambda g: g["counts"].get("pending", 0), reverse=not _asc)
+    else:
+        grouped.sort(
+            key=lambda item: (
+                item["counts"].get("pending", 0),
+                item.get("priority_score") or 0,
+            ),
+            reverse=True,
+        )
 
     return grouped
 
@@ -626,6 +678,10 @@ async def list_alerts(
     match_method: Optional[str] = None,
     min_score: Optional[float] = Query(None, ge=0, le=1),
     kev_only: Optional[bool] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    sort_by: Optional[str] = Query(None),
+    sort_dir: Optional[str] = Query("desc"),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     _: M.User = Depends(require_reader),
@@ -673,7 +729,29 @@ async def list_alerts(
         like_asset = f"%{asset.strip()}%"
         q = q.where(cast(M.Alert.matched_assets, String).ilike(like_asset))
 
-    q = q.order_by(desc(M.Alert.created_at)).limit(limit).offset(offset)
+    if date_from:
+        try:
+            q = q.where(M.Alert.created_at >= datetime.fromisoformat(date_from))
+        except ValueError:
+            pass
+
+    if date_to:
+        try:
+            q = q.where(M.Alert.created_at <= datetime.fromisoformat(date_to))
+        except ValueError:
+            pass
+
+    _desc = (sort_dir or "desc").lower() != "asc"
+    if sort_by == "severity":
+        order_col = _SEV_RANK
+    elif sort_by == "match_score":
+        order_col = M.Alert.match_score
+    elif sort_by == "client_name":
+        order_col = M.Client.name
+    else:
+        order_col = M.Alert.created_at
+
+    q = q.order_by(desc(order_col) if _desc else order_col).limit(limit).offset(offset)
 
     result = await db.execute(q)
     return result.scalars().unique().all()

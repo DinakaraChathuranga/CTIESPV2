@@ -784,11 +784,35 @@ export function Alerts({ toast, onCountChange }) {
   const [search, setSearch] = useState('');
   const [minScore, setMinScore] = useState('');
   const [kevOnly, setKevOnly] = useState(false);
+  const [clientId, setClientId] = useState('');
+  const [matchMethod, setMatchMethod] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [sortBy, setSortBy] = useState('');
+  const [sortDir, setSortDir] = useState('desc');
+  const [clients, setClients] = useState([]);
   const [allExpanded, setAllExpanded] = useState(false);
-  const [expandKey, setExpandKey] = useState(0); // bump to reset all group states
+  const [expandKey, setExpandKey] = useState(0);
 
-  const params = { status: status || undefined, severity: severity || undefined, search: search || undefined, min_score: minScore ? Number(minScore) / 100 : undefined, kev_only: kevOnly || undefined };
-  const { data: list, reload, loading } = useAsync(() => mode === 'grouped' ? alertsAPI.grouped(params) : alertsAPI.list({ ...params, limit: 300 }), [mode, status, severity, search, minScore, kevOnly]);
+  useEffect(() => { clientsAPI.list().then(setClients).catch(() => setClients([])); }, []);
+
+  const params = {
+    status: status || undefined,
+    severity: severity || undefined,
+    search: search || undefined,
+    min_score: minScore ? Number(minScore) / 100 : undefined,
+    kev_only: kevOnly || undefined,
+    client_id: clientId || undefined,
+    match_method: matchMethod || undefined,
+    date_from: dateFrom || undefined,
+    date_to: dateTo || undefined,
+    sort_by: sortBy || undefined,
+    sort_dir: sortDir || undefined,
+  };
+  const { data: list, reload, loading } = useAsync(
+    () => mode === 'grouped' ? alertsAPI.grouped(params) : alertsAPI.list({ ...params, limit: 300 }),
+    [mode, status, severity, search, minScore, kevOnly, clientId, matchMethod, dateFrom, dateTo, sortBy, sortDir],
+  );
 
   useEffect(() => { alertsAPI.stats().then(s => onCountChange?.('alerts', s.pending || 0)).catch(() => {}); }, [list]);
 
@@ -799,9 +823,8 @@ export function Alerts({ toast, onCountChange }) {
     catch (e) { toast(e.message, 'error'); }
   };
 
-  // Count active filters
-  const activeFilters = [status, severity, search, minScore ? `${minScore}%` : '', kevOnly ? 'KEV' : ''].filter(Boolean).length;
-  const clearFilters = () => { setStatus('pending'); setSeverity(''); setSearch(''); setMinScore(''); setKevOnly(false); };
+  const activeFilters = [status, severity, search, minScore ? `${minScore}%` : '', kevOnly ? 'KEV' : '', clientId, matchMethod, dateFrom, dateTo].filter(Boolean).length;
+  const clearFilters = () => { setStatus('pending'); setSeverity(''); setSearch(''); setMinScore(''); setKevOnly(false); setClientId(''); setMatchMethod(''); setDateFrom(''); setDateTo(''); setSortBy(''); setSortDir('desc'); };
 
   const resultCount = Array.isArray(list) ? list.length : 0;
 
@@ -830,25 +853,24 @@ export function Alerts({ toast, onCountChange }) {
 
       {/* Filter bar */}
       <Card style={{ marginBottom: 18, padding: 14 }}>
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-          {/* Search with icon */}
+        {/* Row 1: search, status, severity, score, KEV, badges */}
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 10 }}>
           <div style={{ flex: 1, minWidth: 200, position: 'relative' }}>
             <span style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: T.muted, fontSize: 13, pointerEvents: 'none' }}>⌕</span>
             <Inp value={search} onChange={e => setSearch(e.target.value)} placeholder="Search CVE, client, asset, notes…" style={{ paddingLeft: 30 }} />
           </div>
 
-          <Sel value={status} onChange={e => setStatus(e.target.value)} style={{ width: 150 }}>
+          <Sel value={status} onChange={e => setStatus(e.target.value)} style={{ width: 140 }}>
             <option value="">All status</option>
             <option value="pending">Pending</option>
             <option value="approved">Approved</option>
             <option value="rejected">Rejected</option>
           </Sel>
 
-          <Sel value={severity} onChange={e => setSeverity(e.target.value)} style={{ width: 150 }}>
+          <Sel value={severity} onChange={e => setSeverity(e.target.value)} style={{ width: 140 }}>
             {sevOptions.map(s => <option key={s} value={s}>{s || 'All severity'}</option>)}
           </Sel>
 
-          {/* Min score input with % label */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <Inp
               value={minScore}
@@ -859,7 +881,6 @@ export function Alerts({ toast, onCountChange }) {
             {minScore && <span style={{ fontFamily: T.mono, fontSize: 11, color: T.subtle, whiteSpace: 'nowrap' }}>Min {minScore}%</span>}
           </div>
 
-          {/* KEV pill toggle */}
           <button onClick={() => setKevOnly(v => !v)} style={{
             background: kevOnly ? T.red : T.surface,
             color: kevOnly ? '#fff' : T.muted,
@@ -872,22 +893,75 @@ export function Alerts({ toast, onCountChange }) {
             🔴 KEV
           </button>
 
-          {/* Active filters badge */}
           {activeFilters > 0 && (
             <span style={{ background: T.blueDim, color: T.blue, border: `1px solid ${T.blue}44`, borderRadius: 12, padding: '2px 9px', fontFamily: T.mono, fontSize: 10, whiteSpace: 'nowrap' }}>
               {activeFilters} filter{activeFilters > 1 ? 's' : ''} active
             </span>
           )}
-
-          {/* Clear filters */}
           {activeFilters > 0 && (
             <Btn sm variant="ghost" onClick={clearFilters}>✕ Clear</Btn>
           )}
-
-          {/* Result count */}
           <span style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, whiteSpace: 'nowrap', marginLeft: 'auto' }}>
             Showing {resultCount} {mode === 'grouped' ? 'CVE groups' : 'alerts'}
           </span>
+        </div>
+
+        {/* Row 2: client, method, date range, sort */}
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', borderTop: `1px solid ${T.border}`, paddingTop: 10 }}>
+          <Sel value={clientId} onChange={e => setClientId(e.target.value)} style={{ width: 180 }}>
+            <option value="">All clients</option>
+            {clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </Sel>
+
+          <Sel value={matchMethod} onChange={e => setMatchMethod(e.target.value)} style={{ width: 140 }}>
+            <option value="">All methods</option>
+            <option value="cpe">CPE</option>
+            <option value="semantic">Semantic</option>
+          </Sel>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span style={{ fontFamily: T.mono, fontSize: 11, color: T.muted, whiteSpace: 'nowrap' }}>From</span>
+            <input
+              type="date"
+              value={dateFrom}
+              onChange={e => setDateFrom(e.target.value)}
+              style={{ fontFamily: T.mono, fontSize: 12, background: T.surface, color: T.fg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', outline: 'none' }}
+            />
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span style={{ fontFamily: T.mono, fontSize: 11, color: T.muted, whiteSpace: 'nowrap' }}>To</span>
+            <input
+              type="date"
+              value={dateTo}
+              onChange={e => setDateTo(e.target.value)}
+              style={{ fontFamily: T.mono, fontSize: 12, background: T.surface, color: T.fg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', outline: 'none' }}
+            />
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 'auto' }}>
+            <span style={{ fontFamily: T.mono, fontSize: 11, color: T.muted, whiteSpace: 'nowrap' }}>Sort</span>
+            <Sel value={sortBy} onChange={e => setSortBy(e.target.value)} style={{ width: 140 }}>
+              <option value="">Default</option>
+              <option value="severity">Severity</option>
+              <option value="date">Date</option>
+              <option value="cvss">CVSS Score</option>
+              {mode === 'grouped' && <option value="pending">Pending count</option>}
+              {mode === 'list' && <option value="match_score">Match Score</option>}
+              {mode === 'list' && <option value="client_name">Client Name</option>}
+            </Sel>
+            <button
+              onClick={() => setSortDir(d => d === 'asc' ? 'desc' : 'asc')}
+              title={sortDir === 'asc' ? 'Ascending — click to switch' : 'Descending — click to switch'}
+              style={{
+                background: T.surface, color: T.fg, border: `1px solid ${T.border}`,
+                borderRadius: 6, padding: '6px 10px', cursor: 'pointer',
+                fontFamily: T.mono, fontSize: 13, lineHeight: 1,
+              }}
+            >
+              {sortDir === 'asc' ? '↑' : '↓'}
+            </button>
+          </div>
         </div>
       </Card>
 
