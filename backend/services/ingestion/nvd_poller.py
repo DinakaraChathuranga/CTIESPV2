@@ -41,6 +41,33 @@ def _get_cvss_data(item: dict) -> dict:
             "attack_vector": None, "attack_complexity": None, "privileges_required": None}
 
 
+def _get_affected_data(item: dict) -> List[str]:
+    """
+    Extract vendor+product pairs from the NVD 'affected[].affectedData[]' field.
+    This field is populated for new CVEs before NVD has finished CPE analysis.
+    """
+    products: List[str] = []
+    seen: set = set()
+
+    for entry in item.get("affected", []):
+        for ad in entry.get("affectedData", []):
+            vendor = (ad.get("vendor") or "").strip()
+            product = (ad.get("product") or "").strip()
+            if not product:
+                continue
+            # Prepend vendor only when it adds information not already in the product name
+            if vendor and vendor.lower() not in product.lower():
+                display = f"{vendor} {product}"
+            else:
+                display = product
+            key = display.lower()
+            if key not in seen:
+                seen.add(key)
+                products.append(display)
+
+    return products[:30]
+
+
 def _get_cpe_data(item: dict) -> tuple[list, list]:
     """Extract CPE 2.3 strings and human-readable product names."""
     cpe_strings: List[str] = []
@@ -98,7 +125,12 @@ def _nvd_item_to_normalized(item: dict) -> Optional[NormalizedCVE]:
         return None
 
     cpe_strings, products = _get_cpe_data(item)
-    # Fallback: extract products from title/description when NVD has no CPE data yet
+
+    # Fallback 1: NVD 'affected' field — populated before CPE analysis is complete
+    if not products:
+        products = _get_affected_data(item)
+
+    # Fallback 2: scan title/description for known vendor names
     if not products:
         title_text = item.get("descriptions", [{}])[0].get("value", "") if isinstance(item, dict) else ""
         import re

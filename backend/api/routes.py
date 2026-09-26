@@ -2071,6 +2071,57 @@ async def trigger_asset_embedding(
     }
 
 
+@system_router.post("/backfill-affected-products")
+async def backfill_affected_products(
+    _: M.User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Re-extract affected_products from stored raw_data for NVD CVEs that were
+    ingested before the 'affected.affectedData' extraction was implemented.
+    Safe to run multiple times — only processes CVEs with empty affected_products.
+    """
+    from services.ingestion.nvd_poller import _get_affected_data
+
+    result = await db.execute(
+        select(M.CVE.id)
+        .where(M.CVE.source == "nvd")
+        .where(M.CVE.raw_data.isnot(None))
+        .where(
+            or_(
+                M.CVE.affected_products.is_(None),
+                cast(M.CVE.affected_products, String).in_(["null", "[]", ""]),
+            )
+        )
+    )
+    ids_to_process = [row[0] for row in result.fetchall()]
+
+    updated = 0
+    skipped = 0
+    BATCH = 100
+
+    for i in range(0, len(ids_to_process), BATCH):
+        batch_ids = ids_to_process[i : i + BATCH]
+        batch_result = await db.execute(select(M.CVE).where(M.CVE.id.in_(batch_ids)))
+        cves = batch_result.scalars().all()
+
+        for cve in cves:
+            if not cve.raw_data:
+                skipped += 1
+                continue
+            products = _get_affected_data(cve.raw_data)
+            if not products:
+                skipped += 1
+                continue
+            cve.affected_products = products
+            updated += 1
+
+        await db.commit()
+
+    logger.info("[Backfill] affected_products: updated=%d skipped=%d total=%d", updated, skipped, len(ids_to_process))
+    return {"updated": updated, "skipped": skipped, "total": len(ids_to_process)}
+
+
 async def _last_poll_time(db: AsyncSession, source: str):
     result = await db.execute(
         select(M.PollLog)

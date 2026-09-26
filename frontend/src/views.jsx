@@ -508,6 +508,7 @@ export function Feed({ toast, isAdmin }) {
   const [polling, setPolling] = useState('');
   const [expanded, setExpanded] = useState({});
   const [clients, setClients] = useState([]);
+  const [backfilling, setBackfilling] = useState(false);
   const { confirm, Dialog } = useConfirm();
 
   useEffect(() => setPage(0), [sev, search, kev]);
@@ -519,6 +520,16 @@ export function Feed({ toast, isAdmin }) {
   const selectedClient = useMemo(() => clients.find(c => c.id === f.direct_client_id), [clients, f.direct_client_id]);
 
   const poll = async src => { setPolling(src); try { await cvesAPI.poll(src); toast(`Poll triggered for ${src}`, 'warn'); setTimeout(reload, 20000); } catch (e) { toast(e.message, 'error'); } finally { setTimeout(() => setPolling(''), 3000); } };
+
+  const runBackfill = async () => {
+    setBackfilling(true);
+    try {
+      const r = await systemAPI.backfillProducts();
+      toast(`Backfill done — ${r.updated} CVEs updated, ${r.skipped} skipped (no data available)`, 'success');
+      reload();
+    } catch (e) { toast(e.message, 'error'); }
+    finally { setBackfilling(false); }
+  };
 
   const submit = async () => {
     if (!f.cve_ids || !f.title) return toast('CVE ID and title are required', 'error');
@@ -548,7 +559,7 @@ export function Feed({ toast, isAdmin }) {
 
   return (
     <div className="slide-in" style={{ padding: 32 }}>
-      <SectionHead title="CVE Intelligence Feed" sub="Auto-ingested CVEs and manual CVE advisory creation." action={<><div style={{ display: 'flex', gap: 6 }}>{['nvd', 'cisa', 'rss', 'all'].map(src => <Btn key={src} sm variant="ghost" loading={polling === src} onClick={() => poll(src)}>⟳ {src.toUpperCase()}</Btn>)}</div>{isAdmin && <Btn variant="primary" sm onClick={() => setShowForm(v => !v)}>+ Manual Ingest</Btn>}</>} />
+      <SectionHead title="CVE Intelligence Feed" sub="Auto-ingested CVEs and manual CVE advisory creation." action={<><div style={{ display: 'flex', gap: 6 }}>{['nvd', 'cisa', 'rss', 'all'].map(src => <Btn key={src} sm variant="ghost" loading={polling === src} onClick={() => poll(src)}>⟳ {src.toUpperCase()}</Btn>)}{isAdmin && <Btn sm variant="ghost" loading={backfilling} onClick={runBackfill} title="Re-extract affected products from stored NVD raw data for CVEs that have empty product lists">↻ Backfill Products</Btn>}</div>{isAdmin && <Btn variant="primary" sm onClick={() => setShowForm(v => !v)}>+ Manual Ingest</Btn>}</>} />
 
       {isAdmin && showForm && <Card style={{ marginBottom: 22, borderColor: `${T.red}44` }}>
         <div style={{ fontFamily: T.head, fontWeight: 700, fontSize: 15, color: T.text, marginBottom: 18 }}>Manual CVE Entry</div>

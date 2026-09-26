@@ -153,9 +153,10 @@ export const samplesAPI = {
 
 // ── System API ────────────────────────────────────────────────────────────────
 export const systemAPI = {
-  health:      () => http.get('/system/health'),
-  stats:       () => http.get('/system/stats'),
-  embedAssets: () => http.post('/system/embed-assets'),
+  health:            () => http.get('/system/health'),
+  stats:             () => http.get('/system/stats'),
+  embedAssets:       () => http.post('/system/embed-assets'),
+  backfillProducts:  () => http.post('/system/backfill-affected-products'),
 };
 
 // ── Notifications API ─────────────────────────────────────────────────────────
