@@ -198,6 +198,7 @@ async def set_assets(
             client_id=client_id,
             asset_name=asset_name,
             cpe_string=item.cpe_string,
+            excluded=item.excluded,
         )
         db.add(asset)
         new_assets.append(asset)

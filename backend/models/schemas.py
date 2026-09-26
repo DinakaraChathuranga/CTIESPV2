@@ -67,6 +67,7 @@ class TokenOut(BaseModel):
 class AssetIn(BaseModel):
     asset_name: str = Field(..., min_length=1, max_length=512)
     cpe_string: Optional[str] = None
+    excluded: bool = False
 
 
 class ClientCreate(BaseModel):
@@ -85,6 +86,7 @@ class AssetOut(BaseModel):
     id: str
     asset_name: str
     cpe_string: Optional[str]
+    excluded: bool = False
     has_embedding: bool = False
 
     class Config:
@@ -96,6 +98,7 @@ class AssetOut(BaseModel):
             id=a.id,
             asset_name=a.asset_name,
             cpe_string=a.cpe_string,
+            excluded=bool(a.excluded),
             has_embedding=a.embedding is not None,
         )
 

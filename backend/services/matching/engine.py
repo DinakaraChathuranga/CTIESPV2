@@ -558,7 +558,7 @@ async def match_cve_to_clients(
         if not assets:
             continue
 
-        asset_names = [asset.asset_name for asset in assets if asset.asset_name]
+        asset_names = [asset.asset_name for asset in assets if asset.asset_name and not asset.excluded]
 
         # Client-level coarse pre-filter.
         if cve_products and not _keyword_pre_filter(cve_products, asset_names):
@@ -577,6 +577,9 @@ async def match_cve_to_clients(
         for asset in assets:
             asset_name = asset.asset_name or ""
             if not asset_name.strip():
+                continue
+            if asset.excluded:
+                logger.debug("[Match] Skipping excluded asset '%s' for client '%s'", asset_name, client.name)
                 continue
 
             asset_matched = False

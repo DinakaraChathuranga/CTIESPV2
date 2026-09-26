@@ -261,11 +261,13 @@ export function Clients({ toast, isAdmin }) {
     catch (e) { toast(e.message, 'error'); }
   });
 
+  const _assetPayload = a => ({ asset_name: a.asset_name, cpe_string: a.cpe_string, excluded: a.excluded || false });
+
   const addAsset = async client => {
     const name = (assetInput[client.id] || '').trim();
     if (!name) return;
     const cpe = (assetCpe[client.id] || '').trim() || null;
-    const updated = [...(client.assets || []).map(a => ({ asset_name: a.asset_name, cpe_string: a.cpe_string })), { asset_name: name, cpe_string: cpe }];
+    const updated = [...(client.assets || []).map(_assetPayload), { asset_name: name, cpe_string: cpe, excluded: false }];
     try {
       await clientsAPI.setAssets(client.id, updated);
       setAssetInput(v => ({ ...v, [client.id]: '' }));
@@ -276,9 +278,20 @@ export function Clients({ toast, isAdmin }) {
   };
 
   const removeAsset = async (client, assetName) => {
-    const updated = (client.assets || []).filter(a => a.asset_name !== assetName).map(a => ({ asset_name: a.asset_name, cpe_string: a.cpe_string }));
+    const updated = (client.assets || []).filter(a => a.asset_name !== assetName).map(_assetPayload);
     try { await clientsAPI.setAssets(client.id, updated); reload(); }
     catch (e) { toast(e.message, 'error'); }
+  };
+
+  const toggleExcluded = async (client, assetId) => {
+    const updated = (client.assets || []).map(a => ({
+      ..._assetPayload(a),
+      excluded: a.id === assetId ? !a.excluded : a.excluded,
+    }));
+    try {
+      await clientsAPI.setAssets(client.id, updated);
+      reload();
+    } catch (e) { toast(e.message, 'error'); }
   };
 
   return (
@@ -341,8 +354,29 @@ export function Clients({ toast, isAdmin }) {
                 <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, textTransform: 'uppercase', letterSpacing: '.1em', marginBottom: 10 }}>Asset Registry ({(c.assets || []).length} products)</div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, marginBottom: isAdmin ? 14 : 0 }}>
                   {(c.assets || []).map(a => (
-                    <span key={a.id} style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 6, padding: '4px 10px', fontFamily: T.head, fontSize: 12, color: T.subtle, display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                      {a.has_embedding && <span style={{ color: T.teal, fontSize: 10 }}>⊕</span>}{a.asset_name}{a.cpe_string && <span style={{ fontFamily: T.mono, fontSize: 9, color: T.muted }}>CPE</span>}{isAdmin && <button onClick={() => removeAsset(c, a.asset_name)} style={{ background: 'none', border: 'none', color: T.muted, cursor: 'pointer', fontSize: 11 }}>✕</button>}
+                    <span key={a.id} style={{
+                      background: a.excluded ? T.orangeDim : T.surface,
+                      border: `1px solid ${a.excluded ? T.orange + '55' : T.border}`,
+                      borderRadius: 6, padding: '4px 10px',
+                      fontFamily: T.head, fontSize: 12,
+                      color: a.excluded ? T.muted : T.subtle,
+                      display: 'inline-flex', alignItems: 'center', gap: 8,
+                      opacity: a.excluded ? 0.75 : 1,
+                    }}>
+                      {a.excluded
+                        ? <span style={{ color: T.orange, fontSize: 10 }} title="Excluded from matching">⊘</span>
+                        : a.has_embedding && <span style={{ color: T.teal, fontSize: 10 }}>⊕</span>
+                      }
+                      <span style={{ textDecoration: a.excluded ? 'line-through' : 'none' }}>{a.asset_name}</span>
+                      {a.cpe_string && <span style={{ fontFamily: T.mono, fontSize: 9, color: T.muted }}>CPE</span>}
+                      {isAdmin && <>
+                        <button
+                          onClick={() => toggleExcluded(c, a.id)}
+                          title={a.excluded ? 'Re-include in matching' : 'Exclude from matching'}
+                          style={{ background: 'none', border: 'none', color: a.excluded ? T.orange : T.muted, cursor: 'pointer', fontSize: 11, lineHeight: 1 }}
+                        >{a.excluded ? '◎' : '⊘'}</button>
+                        <button onClick={() => removeAsset(c, a.asset_name)} style={{ background: 'none', border: 'none', color: T.muted, cursor: 'pointer', fontSize: 11 }}>✕</button>
+                      </>}
                     </span>
                   ))}
                   {!(c.assets || []).length && <span style={{ color: T.muted, fontSize: 12 }}>No assets — add products to enable CVE matching</span>}

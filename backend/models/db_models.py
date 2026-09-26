@@ -62,6 +62,7 @@ class ClientAsset(Base):
     client_id: Mapped[str] = mapped_column(String(36), ForeignKey("clients.id", ondelete="CASCADE"))
     asset_name: Mapped[str] = mapped_column(String(512), nullable=False)
     cpe_string: Mapped[Optional[str]] = mapped_column(Text)
+    excluded: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     # 768-dim all-mpnet-base-v2 embeddings
     embedding: Mapped[Optional[List[float]]] = mapped_column(Vector(768))
 
