@@ -1149,6 +1149,21 @@ def _build_email_html(data: dict, alert_number: str, client_name: str) -> str:
             return ", ".join(str(i) for i in v if i) if v else default
         return str(v).strip() if v else default
 
+    def _trim_summary(text, limit=300):
+        """Trim a summary to ~limit chars at a sentence/word boundary (no mid-word cut)."""
+        text = (text or "").strip()
+        if len(text) <= limit:
+            return text
+        cut = text[:limit]
+        # Prefer ending at the last sentence terminator
+        for sep in (". ", "! ", "? "):
+            idx = cut.rfind(sep)
+            if idx > limit * 0.5:
+                return cut[:idx + 1].strip()
+        # Otherwise cut at the last space and add ellipsis
+        sp = cut.rfind(" ")
+        return (cut[:sp] if sp > 0 else cut).strip() + "…"
+
     def list_slot(key, count, alt_key=None):
         items = data.get(key) or (data.get(alt_key) if alt_key else None) or []
         if isinstance(items, str):
@@ -1187,12 +1202,13 @@ def _build_email_html(data: dict, alert_number: str, client_name: str) -> str:
         "{{ALERT_TITLE}}":             g("title", alert_number),
         "{{SEVERITY}}":                severity,
         "{{ALERT_NUMBER}}":            alert_number,
+        "{{CVE_ID}}":                  g("cve_ids", g("cve_id", "—")),
         "{{TYPE}}":                    g("type", g("vulnerability_type", "Vulnerability")),
         "{{TARGET_PLATFORMS}}":        g("target_platforms", g("affected_products", "—")),
         "{{CLIENT_NAME}}":             client_name,
         "{{GENERATED_DATE}}":          data.get("generated_at", "")[:10] if data.get("generated_at") else datetime.now().strftime("%B %d, %Y"),
         "{{AFFECTED_PRODUCT}}":        g("affected_products", g("product", "—")),
-        "{{THREAT_SUMMARY}}":          g("threat_summary", g("client_note", g("executive_summary", "—")))[:140],
+        "{{THREAT_SUMMARY}}":          _trim_summary(g("threat_summary", g("client_note", g("executive_summary", "—")))),
         "{{DESCRIPTION_PARAGRAPH_1}}": g("description", g("executive_summary", "—")),
         "{{DESCRIPTION_PARAGRAPH_2}}": g("technical_details", ""),
         "{{DESCRIPTION_PARAGRAPH_3}}": g("description_3", ""),

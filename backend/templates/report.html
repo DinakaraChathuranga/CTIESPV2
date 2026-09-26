@@ -351,6 +351,11 @@
       <div class="cover-colon">:</div>
       <div class="cover-value" style="font-family: 'Courier New', monospace; font-size: 9pt;">{{ d.alert_number }}</div>
     </div>
+    <div class="cover-row">
+      <div class="cover-label">CVE ID</div>
+      <div class="cover-colon">:</div>
+      <div class="cover-value" style="font-family: 'Courier New', monospace; font-size: 9pt; font-weight: 600;">{{ d.cve_ids }}</div>
+    </div>
   </div>
 
   <div class="cover-date-bottom">{{ report_date }}</div>
@@ -371,7 +376,7 @@
         <tr>
           <th style="width:45%; text-align:left;">Product</th>
           <th style="width:20%;">Severity</th>
-          <th>Threat</th>
+          <th>CVE ID</th>
         </tr>
       </thead>
       <tbody>

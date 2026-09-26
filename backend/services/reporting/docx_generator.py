@@ -81,7 +81,7 @@ def generate_docx(data, client_name, alert_number, output_path):
     hdr_cells = ov_table.rows[0].cells
     hdr_cells[0].text = 'Product'
     hdr_cells[1].text = 'Severity'
-    hdr_cells[2].text = 'Threat'
+    hdr_cells[2].text = 'CVE ID'
     
     for i, item in enumerate(overview):
         row_cells = ov_table.rows[i+1].cells

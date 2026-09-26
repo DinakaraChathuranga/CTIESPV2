@@ -93,7 +93,7 @@ async def _call_openai(prompt: str) -> str:
             {"role": "user", "content": prompt},
         ],
         temperature=0.3,
-        max_tokens=1500,
+        max_tokens=settings.MAX_REPORT_TOKENS,
         response_format={"type": "json_object"},
     )
     return response.choices[0].message.content
@@ -135,7 +135,26 @@ def _parse_response(raw: str) -> dict:
     end = cleaned.rfind("}") + 1
     if start == -1:
         raise ValueError("No JSON found in response")
-    return json.loads(cleaned[start:end])
+    try:
+        data = json.loads(cleaned[start:end])
+    except json.JSONDecodeError as e:
+        # Truncated/invalid JSON (e.g. token limit hit) — fail loudly so a
+        # broken advisory is never shipped to a client.
+        raise ValueError(
+            f"Report JSON parse failed (likely truncated response): {e}. "
+            f"Length={len(cleaned)} chars."
+        )
+    # Validate critical fields are present and not truncated mid-sentence.
+    required = ["title", "description", "overview_table", "impact"]
+    missing = [k for k in required if not data.get(k)]
+    if missing:
+        raise ValueError(f"Report missing required fields: {missing} (response may be truncated)")
+    # Detect truncation: text fields ending mid-word without terminal punctuation
+    for key in ("threat", "description"):
+        val = data.get(key)
+        if isinstance(val, str) and val and val[-1] not in ".!?\"')]" and len(val) > 40:
+            raise ValueError(f"Field '{key}' appears truncated (ends: ...{val[-30:]!r})")
+    return data
 
 
 def _fallback_report(cve, client, alert):

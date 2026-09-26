@@ -208,6 +208,12 @@ def generate_report_task(self, alert_id: str):
 
             # Step 1 — AI generation with Postgres RAG
             report_data, rag_filenames = await generate_report_data(cve, client, alert)
+            # Guarantee identity fields regardless of LLM output (prevents blank CVE ID/title)
+            report_data["cve_ids"] = cve.cve_ids
+            if not report_data.get("title"):
+                report_data["title"] = cve.title or cve.cve_ids
+            if not report_data.get("severity"):
+                report_data["severity"] = cve.severity
 
             # Step 2 — DOCX rendering
             alert_number = report_data.get("alert_number", "ADVISORY")
@@ -440,6 +446,12 @@ def auto_process_alert_task(self, alert_id: str):
             # ── Step 2: Generate report ───────────────────────────────────────
             logger.info(f"[AutoPipeline] Generating report for {alert_id}")
             report_data, rag_filenames = await generate_report_data(cve, client, alert)
+            # Guarantee identity fields regardless of LLM output (prevents blank CVE ID/title)
+            report_data["cve_ids"] = cve.cve_ids
+            if not report_data.get("title"):
+                report_data["title"] = cve.title or cve.cve_ids
+            if not report_data.get("severity"):
+                report_data["severity"] = cve.severity
             alert_number = report_data.get("alert_number", "ADVISORY")
 
             os.makedirs(settings.REPORT_OUTPUT_DIR, exist_ok=True)
