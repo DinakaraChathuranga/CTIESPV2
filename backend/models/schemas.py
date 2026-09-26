@@ -121,6 +121,13 @@ class AssetsUpdate(BaseModel):
     assets: List[AssetIn]
 
 
+class CsvImportResult(BaseModel):
+    imported: int
+    skipped: int
+    total: int
+    errors: List[str] = []
+
+
 # ─── CVEs ─────────────────────────────────────────────────────────────────────
 
 class CVECreate(BaseModel):

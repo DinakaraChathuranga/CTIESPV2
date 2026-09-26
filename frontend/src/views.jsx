@@ -230,6 +230,11 @@ export function Clients({ toast, isAdmin }) {
   const [saving, setSaving] = useState(false);
   const [assetInput, setAssetInput] = useState({});
   const [assetCpe, setAssetCpe] = useState({});
+  const [importModal, setImportModal] = useState(null);
+  const [importFile, setImportFile] = useState(null);
+  const [importRows, setImportRows] = useState(0);
+  const [importMode, setImportMode] = useState('merge');
+  const [importing, setImporting] = useState(false);
 
   const openNew = () => { setForm({ name: '', email: '', email_cc: '', company: '', auto_send: false }); setModal('new'); };
   const openEdit = c => { setForm({ name: c.name, email: c.email, email_cc: c.email_cc || '', company: c.company || '', auto_send: !!c.auto_send }); setModal(c.id); };
@@ -294,6 +299,38 @@ export function Clients({ toast, isAdmin }) {
     } catch (e) { toast(e.message, 'error'); }
   };
 
+  const _countCsvRows = text => {
+    const lines = text.split(/\r?\n/).filter(l => l.trim());
+    if (!lines.length) return 0;
+    const firstLower = lines[0].toLowerCase();
+    const hasHeader = ['asset', 'name', 'product', 'cpe'].some(kw => firstLower.includes(kw));
+    return hasHeader ? lines.length - 1 : lines.length;
+  };
+
+  const handleImportFile = file => {
+    setImportFile(file);
+    const reader = new FileReader();
+    reader.onload = e => setImportRows(_countCsvRows(e.target.result || ''));
+    reader.readAsText(file);
+  };
+
+  const closeImportModal = () => { setImportModal(null); setImportFile(null); setImportRows(0); setImportMode('merge'); };
+
+  const submitImport = async clientId => {
+    if (!importFile) return;
+    setImporting(true);
+    try {
+      const r = await clientsAPI.importCsv(clientId, importFile, importMode);
+      const msg = importMode === 'replace'
+        ? `Imported ${r.imported} assets (replaced all)`
+        : `Imported ${r.imported} new assets${r.skipped ? `, ${r.skipped} already existed` : ''}`;
+      toast(msg, 'success');
+      closeImportModal();
+      reload();
+    } catch (e) { toast(e.message, 'error'); }
+    finally { setImporting(false); }
+  };
+
   return (
     <div className="slide-in" style={{ padding: 32 }}>
       <SectionHead title="Clients & Asset Registry" sub="Search clients and assets. Only security admins can edit the asset registry." action={isAdmin ? <Btn variant="primary" onClick={openNew}>+ Add Client</Btn> : null} />
@@ -319,6 +356,60 @@ export function Clients({ toast, isAdmin }) {
         </Modal>
       )}
       {Dialog}
+
+      {importModal && (
+        <Modal title="Import Assets from CSV" onClose={closeImportModal}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            {/* Drag-drop / click zone */}
+            <div
+              onDragOver={e => e.preventDefault()}
+              onDrop={e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) handleImportFile(f); }}
+              onClick={() => document.getElementById('csv-file-input').click()}
+              style={{
+                border: `2px dashed ${importFile ? T.green : T.border}`,
+                borderRadius: 8, padding: '28px 16px', textAlign: 'center',
+                cursor: 'pointer', background: T.surface,
+                color: importFile ? T.green : T.muted,
+                fontFamily: T.head, fontSize: 13, transition: 'border-color .15s',
+              }}
+            >
+              {importFile
+                ? `${importFile.name} — ${importRows} row${importRows !== 1 ? 's' : ''} detected`
+                : 'Drop a CSV file here, or click to browse'
+              }
+              <input id="csv-file-input" type="file" accept=".csv,.txt" style={{ display: 'none' }}
+                onChange={e => { const f = e.target.files?.[0]; if (f) handleImportFile(f); }} />
+            </div>
+
+            <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, lineHeight: 1.6 }}>
+              Expected columns: <strong>asset_name</strong> (required), <strong>cpe_string</strong> (optional).
+              A header row is auto-detected. One asset per line without headers is also fine.
+            </div>
+
+            <div>
+              <Lbl>Import mode</Lbl>
+              <div style={{ display: 'flex', gap: 8 }}>
+                {[['merge', 'Merge — keep existing assets'], ['replace', 'Replace — clear all first']].map(([val, label]) => (
+                  <button key={val} onClick={() => setImportMode(val)} style={{
+                    background: importMode === val ? T.blueDim : T.surface,
+                    color: importMode === val ? T.blue : T.muted,
+                    border: `1px solid ${importMode === val ? T.blue + '66' : T.border}`,
+                    borderRadius: 6, padding: '7px 14px',
+                    fontFamily: T.mono, fontSize: 11, cursor: 'pointer',
+                  }}>{label}</button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: 8, marginTop: 20 }}>
+            <Btn variant="primary" onClick={() => submitImport(importModal)} loading={importing} disabled={!importFile || importRows === 0}>
+              Import {importRows > 0 ? `${importRows} rows` : ''}
+            </Btn>
+            <Btn variant="ghost" onClick={closeImportModal}>Cancel</Btn>
+          </div>
+        </Modal>
+      )}
 
       {loading ? <LoadingPage message="Loading clients…" /> : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -383,10 +474,11 @@ export function Clients({ toast, isAdmin }) {
                 </div>
 
                 {isAdmin && <>
-                  <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr auto', gap: 8 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr auto auto', gap: 8 }}>
                     <Inp value={assetInput[c.id] || ''} onChange={e => setAssetInput(v => ({ ...v, [c.id]: e.target.value }))} placeholder="Product name (e.g. FortiGate FortiOS 7.4)" onKeyDown={e => e.key === 'Enter' && addAsset(c)} />
                     <Inp value={assetCpe[c.id] || ''} onChange={e => setAssetCpe(v => ({ ...v, [c.id]: e.target.value }))} placeholder="CPE string (optional)" style={{ fontFamily: T.mono, fontSize: 11 }} />
                     <Btn variant="ghost" onClick={() => addAsset(c)} sm>+ Add</Btn>
+                    <Btn variant="ghost" onClick={() => setImportModal(c.id)} sm title="Import from CSV">↑ CSV</Btn>
                   </div>
                   <div style={{ fontFamily: T.mono, fontSize: 9, color: T.muted, marginTop: 6 }}>Non-admin users can view assets only. They cannot add, edit, or delete assets.</div>
                 </>}

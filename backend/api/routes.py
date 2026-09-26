@@ -1,5 +1,7 @@
 # api/routes.py
 import asyncio
+import csv
+import io
 import logging
 import os
 import smtplib
@@ -237,6 +239,110 @@ async def _embed_assets_bg(assets: List[M.ClientAsset]):
 
     except Exception as e:
         logger.error("Background asset embedding failed: %s", e, exc_info=True)
+
+
+@clients_router.post("/{client_id}/assets/import-csv", response_model=S.CsvImportResult)
+async def import_assets_csv(
+    client_id: str,
+    bg: BackgroundTasks,
+    file: UploadFile = File(...),
+    mode: str = "merge",
+    _: M.User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Import assets from a CSV file.
+    mode=merge  — add new assets, keep existing ones (default).
+    mode=replace — clear all assets then import.
+    Expected columns: asset_name (required), cpe_string (optional).
+    A header row is auto-detected; headerless files (one asset per line) are also accepted.
+    """
+    client = await db.get(M.Client, client_id)
+    if not client:
+        raise HTTPException(404, "Client not found")
+
+    raw = await file.read()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1", errors="replace")
+
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    if not lines:
+        raise HTTPException(400, "Empty CSV file")
+
+    # Detect whether the first line is a header
+    first_lower = lines[0].lower()
+    has_header = any(kw in first_lower for kw in ("asset", "name", "product", "cpe"))
+
+    rows: list[dict] = []
+
+    if has_header:
+        reader = csv.DictReader(io.StringIO(text))
+        fn_map = {f: f.lower().strip() for f in (reader.fieldnames or [])}
+        asset_key = next(
+            (k for k, v in fn_map.items() if any(w in v for w in ("asset", "name", "product"))),
+            None,
+        )
+        cpe_key = next((k for k, v in fn_map.items() if "cpe" in v), None)
+
+        if not asset_key:
+            raise HTTPException(
+                400,
+                "Could not find an asset name column. "
+                "Expected a header containing 'asset', 'name', or 'product'.",
+            )
+
+        for row in reader:
+            name = (row.get(asset_key) or "").strip()
+            if name:
+                rows.append({
+                    "asset_name": name,
+                    "cpe_string": (row.get(cpe_key) or "").strip() or None if cpe_key else None,
+                })
+    else:
+        for line in lines:
+            parts = next(csv.reader([line]))
+            name = parts[0].strip() if parts else ""
+            cpe = parts[1].strip() if len(parts) > 1 else None
+            if name:
+                rows.append({"asset_name": name, "cpe_string": cpe or None})
+
+    if not rows:
+        raise HTTPException(400, "No valid asset names found in CSV.")
+
+    existing_names = {a.asset_name.lower() for a in (client.assets or [])} if mode == "merge" else set()
+
+    if mode == "replace":
+        for asset in list(client.assets or []):
+            await db.delete(asset)
+
+    new_assets: list[M.ClientAsset] = []
+    skipped = 0
+
+    for row in rows:
+        if mode == "merge" and row["asset_name"].lower() in existing_names:
+            skipped += 1
+            continue
+        asset = M.ClientAsset(
+            client_id=client_id,
+            asset_name=row["asset_name"],
+            cpe_string=row["cpe_string"],
+            excluded=False,
+        )
+        db.add(asset)
+        new_assets.append(asset)
+
+    await db.commit()
+    await db.refresh(client)
+    bg.add_task(_embed_assets_bg, new_assets)
+
+    logger.info(
+        "[CSV Import] client=%s mode=%s imported=%d skipped=%d total=%d",
+        client_id, mode, len(new_assets), skipped, len(rows),
+    )
+
+    return S.CsvImportResult(imported=len(new_assets), skipped=skipped, total=len(rows))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

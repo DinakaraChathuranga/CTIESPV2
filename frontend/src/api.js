@@ -56,6 +56,14 @@ export const clientsAPI = {
   update:    (id, data)   => http.put(`/clients/${id}`, data),
   delete:    (id)         => http.delete(`/clients/${id}`),
   setAssets: (id, assets) => http.put(`/clients/${id}/assets`, { assets }),
+  importCsv: (id, file, mode = 'merge') => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('mode', mode);
+    return http.post(`/clients/${id}/assets/import-csv`, fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+  },
 };
 
 // ── CVEs API ──────────────────────────────────────────────────────────────────
