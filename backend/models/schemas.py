@@ -74,6 +74,7 @@ class ClientCreate(BaseModel):
     email: str
     email_cc: Optional[str] = ""
     company: Optional[str] = None
+    auto_send: bool = False
 
 
 class ClientUpdate(ClientCreate):
@@ -105,6 +106,7 @@ class ClientOut(BaseModel):
     email: str
     email_cc: Optional[str] = ""
     company: Optional[str]
+    auto_send: bool = False
     created_at: datetime
     assets: List[AssetOut] = []
 

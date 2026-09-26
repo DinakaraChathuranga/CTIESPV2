@@ -348,6 +348,14 @@ def auto_process_alert_task(self, alert_id: str):
                 logger.error(f"[AutoPipeline] Alert {alert_id} missing CVE or client")
                 return
 
+            # Per-client gate: only run auto-pipeline if client has opted in
+            if not getattr(client, "auto_send", False):
+                logger.info(
+                    f"[AutoPipeline] Skipping {alert_id}: client '{client.name}' "
+                    f"has auto_send=False — set via Clients > edit to enable"
+                )
+                return
+
             asset_name = (alert.matched_assets or ["Unknown asset"])[0]
             score = float(alert.match_score or 0)
 

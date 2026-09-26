@@ -231,8 +231,19 @@ export function Clients({ toast, isAdmin }) {
   const [assetInput, setAssetInput] = useState({});
   const [assetCpe, setAssetCpe] = useState({});
 
-  const openNew = () => { setForm({ name: '', email: '', email_cc: '', company: '' }); setModal('new'); };
-  const openEdit = c => { setForm({ name: c.name, email: c.email, email_cc: c.email_cc || '', company: c.company || '' }); setModal(c.id); };
+  const openNew = () => { setForm({ name: '', email: '', email_cc: '', company: '', auto_send: false }); setModal('new'); };
+  const openEdit = c => { setForm({ name: c.name, email: c.email, email_cc: c.email_cc || '', company: c.company || '', auto_send: !!c.auto_send }); setModal(c.id); };
+
+  const toggleAutoSend = async c => {
+    try {
+      await clientsAPI.update(c.id, {
+        name: c.name, email: c.email, email_cc: c.email_cc || '',
+        company: c.company || '', auto_send: !c.auto_send,
+      });
+      toast(c.auto_send ? 'Auto-send disabled' : 'Auto-send enabled — pipeline will now auto-process qualified alerts');
+      reload();
+    } catch (e) { toast(e.message, 'error'); }
+  };
 
   const save = async () => {
     if (!form.name || !form.email) return toast('Name and email required', 'error');
@@ -283,6 +294,13 @@ export function Clients({ toast, isAdmin }) {
             <div><Lbl>TO — Security Contact Email *</Lbl><Inp value={form.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} placeholder="email1@acme.com, email2@acme.com" /></div>
             <div><Lbl>CC — Additional Recipients (optional)</Lbl><Inp value={form.email_cc} onChange={e => setForm(f => ({ ...f, email_cc: e.target.value }))} placeholder="cc1@acme.com, cc2@acme.com" /></div>
             <div><Lbl>Company / Division</Lbl><Inp value={form.company} onChange={e => setForm(f => ({ ...f, company: e.target.value }))} placeholder="Optional" /></div>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', padding: '10px 12px', background: T.surface, borderRadius: 8, border: `1px solid ${form.auto_send ? T.green : T.border}` }}>
+              <input type="checkbox" checked={form.auto_send} onChange={e => setForm(f => ({ ...f, auto_send: e.target.checked }))} style={{ width: 16, height: 16, cursor: 'pointer' }} />
+              <div>
+                <div style={{ fontFamily: T.head, fontWeight: 600, fontSize: 13, color: form.auto_send ? T.green : T.text }}>Auto-Send Reports</div>
+                <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted }}>Pipeline auto-verifies alerts and sends reports without manual approval</div>
+              </div>
+            </label>
           </div>
           <div style={{ display: 'flex', gap: 8, marginTop: 20 }}><Btn variant="primary" onClick={save} loading={saving}>Save</Btn><Btn variant="ghost" onClick={() => setModal(null)}>Cancel</Btn></div>
         </Modal>
@@ -298,7 +316,25 @@ export function Clients({ toast, isAdmin }) {
                   <div style={{ width: 44, height: 44, background: T.surface, borderRadius: 10, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: T.head, fontWeight: 800, fontSize: 20, color: T.red }}>{c.name?.[0]}</div>
                   <div><div style={{ fontFamily: T.head, fontWeight: 700, fontSize: 15, color: T.text }}>{c.name}</div><div style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>TO: {c.email}</div>{c.email_cc && <div style={{ fontFamily: T.mono, fontSize: 11, color: T.subtle }}>CC: {c.email_cc}</div>}{c.company && <div style={{ fontFamily: T.head, fontSize: 12, color: T.subtle }}>{c.company}</div>}</div>
                 </div>
-                {isAdmin && <div style={{ display: 'flex', gap: 8 }}><Btn sm onClick={() => openEdit(c)}>✎ Edit</Btn><Btn sm variant="danger" onClick={() => del(c)}>✕</Btn></div>}
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  {/* Auto-send badge / toggle */}
+                  <button
+                    onClick={() => isAdmin && toggleAutoSend(c)}
+                    title={isAdmin ? (c.auto_send ? 'Auto-send ON — click to disable' : 'Auto-send OFF — click to enable') : (c.auto_send ? 'Auto-send enabled' : 'Auto-send disabled')}
+                    style={{
+                      background: c.auto_send ? '#0d2b1a' : T.surface,
+                      color: c.auto_send ? T.green : T.muted,
+                      border: `1px solid ${c.auto_send ? T.green + '66' : T.border}`,
+                      borderRadius: 12, padding: '3px 10px',
+                      fontFamily: T.mono, fontSize: 10, fontWeight: 700,
+                      cursor: isAdmin ? 'pointer' : 'default',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {c.auto_send ? '⚡ AUTO-SEND ON' : '○ AUTO-SEND OFF'}
+                  </button>
+                  {isAdmin && <><Btn sm onClick={() => openEdit(c)}>✎ Edit</Btn><Btn sm variant="danger" onClick={() => del(c)}>✕</Btn></>}
+                </div>
               </div>
 
               <div style={{ borderTop: `1px solid ${T.border}`, paddingTop: 14 }}>
