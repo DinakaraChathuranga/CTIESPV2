@@ -1230,16 +1230,32 @@ export function Alerts({ toast, onCountChange }) {
 export function Reports({ toast }) {
   const [status, setStatus] = useState('');
   const [search, setSearch] = useState('');
+  const [clientId, setClientId] = useState('');
+  const [cveIds, setCveIds] = useState('');
+  const [asset, setAsset] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [clients, setClients] = useState([]);
   const [preview, setPreview] = useState(null);
+
+  useEffect(() => { clientsAPI.list().then(setClients).catch(() => setClients([])); }, []);
 
   const { data: list, reload, loading } = useAsync(
     () =>
       reportsAPI.list({
         status: status || undefined,
         search: search || undefined,
+        client_id: clientId || undefined,
+        cve_ids: cveIds || undefined,
+        asset: asset || undefined,
+        date_from: dateFrom || undefined,
+        date_to: dateTo || undefined,
       }),
-    [status, search]
+    [status, search, clientId, cveIds, asset, dateFrom, dateTo]
   );
+
+  const activeFilters = [status, search, clientId, cveIds, asset, dateFrom, dateTo].filter(Boolean).length;
+  const clearFilters = () => { setStatus(''); setSearch(''); setClientId(''); setCveIds(''); setAsset(''); setDateFrom(''); setDateTo(''); };
 
   const send = async id => {
     try {
@@ -1484,21 +1500,50 @@ export function Reports({ toast }) {
       )}
 
       <Card style={{ marginBottom: 18, padding: 14 }}>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 180px', gap: 10 }}>
-          <Inp
-            value={search}
-            onChange={e => setSearch(e.target.value)}
-            placeholder="Search report, CVE, title, or client…"
-          />
-
-          <Sel
-            value={status}
-            onChange={e => setStatus(e.target.value)}
-          >
+        {/* Row 1: search + status + badges */}
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 10 }}>
+          <div style={{ flex: 1, minWidth: 200, position: 'relative' }}>
+            <span style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: T.muted, fontSize: 13, pointerEvents: 'none' }}>⌕</span>
+            <Inp value={search} onChange={e => setSearch(e.target.value)} placeholder="Search report #, CVE, title, or client…" style={{ paddingLeft: 30 }} />
+          </div>
+          <Sel value={status} onChange={e => setStatus(e.target.value)} style={{ width: 150 }}>
             <option value="">All status</option>
             <option value="draft">Draft</option>
             <option value="sent">Sent</option>
           </Sel>
+          {activeFilters > 0 && (
+            <span style={{ background: T.blueDim, color: T.blue, border: `1px solid ${T.blue}44`, borderRadius: 12, padding: '2px 9px', fontFamily: T.mono, fontSize: 10, whiteSpace: 'nowrap' }}>
+              {activeFilters} filter{activeFilters > 1 ? 's' : ''} active
+            </span>
+          )}
+          {activeFilters > 0 && <Btn sm variant="ghost" onClick={clearFilters}>✕ Clear</Btn>}
+          <span style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, whiteSpace: 'nowrap', marginLeft: 'auto' }}>
+            {(list || []).length} reports
+          </span>
+        </div>
+
+        {/* Row 2: client, CVE ID, asset, date range */}
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', borderTop: `1px solid ${T.border}`, paddingTop: 10 }}>
+          <Sel value={clientId} onChange={e => setClientId(e.target.value)} style={{ width: 180 }}>
+            <option value="">All clients</option>
+            {clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </Sel>
+
+          <Inp value={cveIds} onChange={e => setCveIds(e.target.value)} placeholder="CVE-ID filter…" style={{ width: 160, fontFamily: T.mono, fontSize: 11 }} />
+
+          <Inp value={asset} onChange={e => setAsset(e.target.value)} placeholder="Asset name filter…" style={{ width: 180 }} />
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span style={{ fontFamily: T.mono, fontSize: 11, color: T.muted, whiteSpace: 'nowrap' }}>From</span>
+            <input type="date" value={dateFrom} onChange={e => setDateFrom(e.target.value)}
+              style={{ fontFamily: T.mono, fontSize: 12, background: T.surface, color: T.fg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', outline: 'none' }} />
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span style={{ fontFamily: T.mono, fontSize: 11, color: T.muted, whiteSpace: 'nowrap' }}>To</span>
+            <input type="date" value={dateTo} onChange={e => setDateTo(e.target.value)}
+              style={{ fontFamily: T.mono, fontSize: 12, background: T.surface, color: T.fg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', outline: 'none' }} />
+          </div>
         </div>
       </Card>
 

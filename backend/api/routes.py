@@ -1259,16 +1259,33 @@ async def list_reports(
     status: Optional[str] = None,
     client_id: Optional[str] = None,
     search: Optional[str] = None,
+    cve_ids: Optional[str] = None,
+    asset: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
     _: M.User = Depends(require_reader),
     db: AsyncSession = Depends(get_db),
 ):
-    q = select(M.Report).join(M.Report.cve, isouter=True).join(M.Report.client, isouter=True)
+    q = (
+        select(M.Report)
+        .join(M.Report.cve, isouter=True)
+        .join(M.Report.client, isouter=True)
+    )
+
+    if asset:
+        q = q.join(M.Alert, M.Report.alert_id == M.Alert.id, isouter=True)
 
     if status:
         q = q.where(M.Report.status == status)
 
     if client_id:
         q = q.where(M.Report.client_id == client_id)
+
+    if cve_ids:
+        q = q.where(M.CVE.cve_ids.ilike(f"%{cve_ids.strip()}%"))
+
+    if asset:
+        q = q.where(cast(M.Alert.matched_assets, String).ilike(f"%{asset.strip()}%"))
 
     if search:
         like = f"%{search.strip()}%"
@@ -1280,6 +1297,18 @@ async def list_reports(
                 M.Client.name.ilike(like),
             )
         )
+
+    if date_from:
+        try:
+            q = q.where(M.Report.generated_at >= datetime.fromisoformat(date_from))
+        except ValueError:
+            pass
+
+    if date_to:
+        try:
+            q = q.where(M.Report.generated_at <= datetime.fromisoformat(date_to + "T23:59:59"))
+        except ValueError:
+            pass
 
     q = q.order_by(desc(M.Report.generated_at))
 
