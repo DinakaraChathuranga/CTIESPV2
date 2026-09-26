@@ -4,7 +4,7 @@ Centralised alert creation — used by all Celery tasks and API routes.
 Handles the unique-constraint on (cve_id, client_id) gracefully.
 """
 import logging
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 async def create_alerts_for_cve(
     cve: CVE,
     db: AsyncSession,
+    batch_id: Optional[str] = None,
+    batch_label: Optional[str] = None,
 ) -> Tuple[int, List[dict]]:
     """
     Run the matching engine for a single CVE and create Alert rows.
@@ -45,7 +47,6 @@ async def create_alerts_for_cve(
 
         safe_score = min(float(match.score or 0), 1.0)
 
-        # ── FIXED: correct indentation — all lines inside the for loop ────────
         alert = Alert(
             cve_id=cve.id,
             client_id=match.client_id,
@@ -63,6 +64,8 @@ async def create_alerts_for_cve(
             ),
             matched_assets=match.matched_assets,
             matched_cpes=match.matched_cpes,
+            batch_id=batch_id,
+            batch_label=batch_label,
         )
         db.add(alert)
         try:
@@ -93,6 +96,8 @@ async def create_alerts_for_cve(
 async def create_alerts_for_cve_list(
     cves: List[CVE],
     db: AsyncSession,
+    batch_id: Optional[str] = None,
+    batch_label: Optional[str] = None,
 ) -> Tuple[int, int]:
     """
     Batch alert creation for a list of CVEs.
@@ -102,7 +107,7 @@ async def create_alerts_for_cve_list(
     cves_matched = 0
 
     for cve in cves:
-        count, _ = await create_alerts_for_cve(cve, db)
+        count, _ = await create_alerts_for_cve(cve, db, batch_id=batch_id, batch_label=batch_label)
         if count:
             total_alerts += count
             cves_matched += 1

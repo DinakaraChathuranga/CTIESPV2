@@ -840,8 +840,15 @@ export function Alerts({ toast, onCountChange }) {
   const [clients, setClients] = useState([]);
   const [allExpanded, setAllExpanded] = useState(false);
   const [expandKey, setExpandKey] = useState(0);
+  const [batchId, setBatchId] = useState('');
+  const [batches, setBatches] = useState([]);
+  const [dismissSeverity, setDismissSeverity] = useState('');
+  const [dismissing, setDismissing] = useState(false);
 
   useEffect(() => { clientsAPI.list().then(setClients).catch(() => setClients([])); }, []);
+  useEffect(() => {
+    alertsAPI.batches().then(d => setBatches(Array.isArray(d) ? d : [])).catch(() => setBatches([]));
+  }, [list]);
 
   const params = {
     status: status || undefined,
@@ -855,13 +862,30 @@ export function Alerts({ toast, onCountChange }) {
     date_to: dateTo || undefined,
     sort_by: sortBy || undefined,
     sort_dir: sortDir || undefined,
+    batch_id: batchId || undefined,
   };
   const { data: list, reload, loading } = useAsync(
     () => mode === 'grouped' ? alertsAPI.grouped(params) : alertsAPI.list({ ...params, limit: 300 }),
-    [mode, status, severity, search, minScore, kevOnly, clientId, matchMethod, dateFrom, dateTo, sortBy, sortDir],
+    [mode, status, severity, search, minScore, kevOnly, clientId, matchMethod, dateFrom, dateTo, sortBy, sortDir, batchId],
   );
 
   useEffect(() => { alertsAPI.stats().then(s => onCountChange?.('alerts', s.pending || 0)).catch(() => {}); }, [list]);
+
+  // ── Batch dismiss ──────────────────────────────────────────────────────────
+  const bulkDismissBatch = async () => {
+    if (!batchId) return;
+    setDismissing(true);
+    try {
+      const r = await alertsAPI.bulkRejectBatch({
+        batch_id: batchId,
+        max_severity: dismissSeverity || undefined,
+        notes: 'Batch dismissed from filter panel.',
+      });
+      toast(`${r.rejected} alerts rejected from batch${r.skipped ? ` (${r.skipped} skipped)` : ''}`, 'success');
+      reload();
+    } catch (e) { toast(e.message, 'error'); }
+    finally { setDismissing(false); }
+  };
 
   // ── Grouped bulk actions ───────────────────────────────────────────────────
   const bulkApprove = async group => {
@@ -934,8 +958,8 @@ export function Alerts({ toast, onCountChange }) {
     } catch (e) { toast(e.message, 'error'); }
   };
 
-  const activeFilters = [status, severity, search, minScore ? `${minScore}%` : '', kevOnly ? 'KEV' : '', clientId, matchMethod, dateFrom, dateTo].filter(Boolean).length;
-  const clearFilters = () => { setStatus('pending'); setSeverity(''); setSearch(''); setMinScore(''); setKevOnly(false); setClientId(''); setMatchMethod(''); setDateFrom(''); setDateTo(''); setSortBy(''); setSortDir('desc'); };
+  const activeFilters = [status, severity, search, minScore ? `${minScore}%` : '', kevOnly ? 'KEV' : '', clientId, matchMethod, dateFrom, dateTo, batchId].filter(Boolean).length;
+  const clearFilters = () => { setStatus('pending'); setSeverity(''); setSearch(''); setMinScore(''); setKevOnly(false); setClientId(''); setMatchMethod(''); setDateFrom(''); setDateTo(''); setSortBy(''); setSortDir('desc'); setBatchId(''); setDismissSeverity(''); };
 
   const resultCount = Array.isArray(list) ? list.length : 0;
 
@@ -1030,6 +1054,15 @@ export function Alerts({ toast, onCountChange }) {
             <option value="semantic">Semantic</option>
           </Sel>
 
+          <Sel value={batchId} onChange={e => setBatchId(e.target.value)} style={{ width: 220 }}>
+            <option value="">All batches</option>
+            {batches.map(b => (
+              <option key={b.batch_id} value={b.batch_id}>
+                {b.batch_label || b.batch_id.slice(0, 8)} ({b.pending}/{b.total})
+              </option>
+            ))}
+          </Sel>
+
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <span style={{ fontFamily: T.mono, fontSize: 11, color: T.muted, whiteSpace: 'nowrap' }}>From</span>
             <input
@@ -1074,6 +1107,26 @@ export function Alerts({ toast, onCountChange }) {
             </button>
           </div>
         </div>
+
+        {/* Row 3: batch dismiss panel — visible only when a batch is selected */}
+        {batchId && (
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', borderTop: `1px solid ${T.border}`, paddingTop: 10, marginTop: 2 }}>
+            <span style={{ fontFamily: T.mono, fontSize: 11, color: T.orange, whiteSpace: 'nowrap', fontWeight: 700 }}>Dismiss batch</span>
+            <Sel value={dismissSeverity} onChange={e => setDismissSeverity(e.target.value)} style={{ width: 180 }}>
+              <option value="">All pending</option>
+              <option value="LOW">LOW and below</option>
+              <option value="MEDIUM">MEDIUM and below</option>
+              <option value="HIGH">HIGH and below</option>
+              <option value="CRITICAL">CRITICAL (all)</option>
+            </Sel>
+            <Btn sm variant="danger" onClick={bulkDismissBatch} disabled={dismissing}>
+              {dismissing ? 'Dismissing…' : 'Reject pending'}
+            </Btn>
+            <span style={{ fontFamily: T.mono, fontSize: 10, color: T.muted }}>
+              Rejects all pending alerts in this batch up to the selected severity.
+            </span>
+          </div>
+        )}
       </Card>
 
       {loading ? (

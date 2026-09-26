@@ -155,6 +155,10 @@ class Alert(Base):
     reviewed_by: Mapped[Optional[str]] = mapped_column(String(255))
     notes: Mapped[Optional[str]] = mapped_column(Text)
 
+    # Ingestion batch (Patch Tuesday noise control)
+    batch_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True, index=True)
+    batch_label: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+
     # Archive / restore tracking
     declined_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     restored_at: Mapped[Optional[datetime]] = mapped_column(DateTime)

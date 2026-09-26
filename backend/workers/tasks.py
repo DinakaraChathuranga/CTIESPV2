@@ -11,6 +11,7 @@ import asyncio
 import logging
 import time
 import os
+import uuid
 from datetime import datetime
 
 from workers.celery_app import app
@@ -58,6 +59,10 @@ async def _run_feed_poll(source: str, poll_fn):
     new_alerts_total = 0
     error_msg = None
 
+    # Batch tag — all alerts from this poll run share the same batch_id
+    batch_id = str(uuid.uuid4())
+    batch_label = f"{source.upper()} {datetime.utcnow().strftime('%Y-%m-%d %H:%M')} UTC"
+
     auto_alert_ids = []
     async with AsyncSessionLocal() as db:
         try:
@@ -87,8 +92,11 @@ async def _run_feed_poll(source: str, poll_fn):
                     .limit(new_cves_total)
                 )
                 recent_cves = result.scalars().all()
-                new_alerts_total, _ = await create_alerts_for_cve_list(recent_cves, db)
-                logger.info(f"[{source}] {new_alerts_total} alerts created")
+                new_alerts_total, _ = await create_alerts_for_cve_list(
+                    recent_cves, db,
+                    batch_id=batch_id, batch_label=batch_label,
+                )
+                logger.info(f"[{source}] {new_alerts_total} alerts created (batch {batch_id[:8]})")
 
                 # Collect high-confidence alerts for auto-pipeline
                 if new_alerts_total > 0:

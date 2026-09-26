@@ -81,9 +81,11 @@ export const alertsAPI = {
   // AI verify: calls OpenAI to confirm/deny the match (score >= 80% required)
   // Does NOT auto-approve — analyst still makes the final decision
   verify:      (id)     => http.post(`/alerts/${id}/verify`),
-  bulkApprove: (data)   => http.post('/alerts/bulk-approve', data),
-  bulkReject:  (data)   => http.post('/alerts/bulk-reject',  data),
-  bulkVerify:  (data)   => http.post('/alerts/bulk-verify',  data),
+  bulkApprove:      (data) => http.post('/alerts/bulk-approve',      data),
+  bulkReject:       (data) => http.post('/alerts/bulk-reject',       data),
+  bulkVerify:       (data) => http.post('/alerts/bulk-verify',       data),
+  bulkRejectBatch:  (data) => http.post('/alerts/bulk-reject-batch', data),
+  batches:          (params) => http.get('/alerts/batches', { params }),
 };
 
 // ── Reports API ───────────────────────────────────────────────────────────────

@@ -200,6 +200,8 @@ class AlertOut(BaseModel):
     notes: Optional[str]
     declined_at: Optional[datetime]
     restored_at: Optional[datetime]
+    batch_id: Optional[str] = None
+    batch_label: Optional[str] = None
     cve: Optional[CVEOut] = None
     client: Optional[ClientOut] = None
 
@@ -231,6 +233,12 @@ class BulkRejectRequest(BaseModel):
 
 class BulkVerifyRequest(BaseModel):
     alert_ids: List[str]
+
+
+class BulkRejectBatchRequest(BaseModel):
+    batch_id: str
+    max_severity: Optional[str] = None  # reject only alerts where CVE severity <= this
+    notes: Optional[str] = None
 
 
 # ─── Reports ──────────────────────────────────────────────────────────────────

@@ -521,6 +521,7 @@ async def grouped_alerts(
     date_to: Optional[str] = None,
     sort_by: Optional[str] = Query(None),
     sort_dir: Optional[str] = Query("desc"),
+    batch_id: Optional[str] = None,
     _: M.User = Depends(require_reader),
     db: AsyncSession = Depends(get_db),
 ):
@@ -561,6 +562,9 @@ async def grouped_alerts(
             q = q.where(M.Alert.created_at <= datetime.fromisoformat(date_to))
         except ValueError:
             pass
+
+    if batch_id:
+        q = q.where(M.Alert.batch_id == batch_id)
 
     if search:
         like = f"%{search.strip()}%"
@@ -682,6 +686,7 @@ async def list_alerts(
     date_to: Optional[str] = None,
     sort_by: Optional[str] = Query(None),
     sort_dir: Optional[str] = Query("desc"),
+    batch_id: Optional[str] = None,
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     _: M.User = Depends(require_reader),
@@ -741,6 +746,9 @@ async def list_alerts(
         except ValueError:
             pass
 
+    if batch_id:
+        q = q.where(M.Alert.batch_id == batch_id)
+
     _desc = (sort_dir or "desc").lower() != "asc"
     if sort_by == "severity":
         order_col = _SEV_RANK
@@ -755,6 +763,95 @@ async def list_alerts(
 
     result = await db.execute(q)
     return result.scalars().unique().all()
+
+
+@alerts_router.get("/batches")
+async def list_alert_batches(
+    limit: int = Query(30, ge=1, le=100),
+    _: M.User = Depends(require_reader),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Return the most recent ingestion batches with alert counts.
+    Used by the Alert Queue to surface Patch Tuesday bulk runs.
+    """
+    rows = await db.execute(
+        select(
+            M.Alert.batch_id,
+            M.Alert.batch_label,
+            func.count(M.Alert.id).label("total"),
+            func.sum(
+                func.cast(M.Alert.status == "pending", M.Alert.match_score.type)
+            ).label("pending_raw"),
+            func.min(M.Alert.created_at).label("first_at"),
+        )
+        .where(M.Alert.batch_id.isnot(None))
+        .group_by(M.Alert.batch_id, M.Alert.batch_label)
+        .order_by(func.min(M.Alert.created_at).desc())
+        .limit(limit)
+    )
+    batches = []
+    for row in rows:
+        batches.append({
+            "batch_id": row.batch_id,
+            "batch_label": row.batch_label,
+            "total": row.total,
+            "first_at": row.first_at.isoformat() if row.first_at else None,
+        })
+    return batches
+
+
+@alerts_router.post("/bulk-reject-batch")
+async def bulk_reject_batch(
+    body: S.BulkRejectBatchRequest,
+    current_user: M.User = Depends(require_reader),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Reject all pending alerts in a batch, optionally filtered by max severity.
+
+    max_severity: if set (e.g. "MEDIUM"), only reject alerts whose CVE severity
+    is MEDIUM or lower. CRITICAL and HIGH are left for manual review.
+    """
+    _SEV_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "UNKNOWN": 0}
+    max_rank = _SEV_ORDER.get((body.max_severity or "").upper(), 999)
+
+    q = (
+        select(M.Alert)
+        .join(M.Alert.cve, isouter=True)
+        .where(M.Alert.batch_id == body.batch_id, M.Alert.status == "pending")
+    )
+    result = await db.execute(q)
+    alerts = result.scalars().unique().all()
+
+    rejected_ids = []
+    now = datetime.utcnow()
+    for alert in alerts:
+        cve = alert.cve
+        sev = (cve.severity if cve else "UNKNOWN") or "UNKNOWN"
+        if _SEV_ORDER.get(sev.upper(), 0) > max_rank:
+            continue
+        alert.status = "rejected"
+        alert.reviewed_at = now
+        alert.reviewed_by = current_user.username
+        alert.declined_at = now
+        alert.restored_at = None
+        if body.notes:
+            alert.notes = _append_note(alert.notes, body.notes)
+        rejected_ids.append(alert.id)
+
+    await db.commit()
+
+    logger.info(
+        "[Alerts] Bulk-reject-batch: batch=%s max_sev=%s rejected=%d by %s",
+        body.batch_id, body.max_severity, len(rejected_ids), current_user.username,
+    )
+
+    return {
+        "rejected": len(rejected_ids),
+        "batch_id": body.batch_id,
+        "message": f"{len(rejected_ids)} alerts rejected from batch",
+    }
 
 
 @alerts_router.post("/bulk-approve")
