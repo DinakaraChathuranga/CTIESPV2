@@ -222,6 +222,15 @@ class BulkApproveRequest(BaseModel):
     notes: Optional[str] = None
 
 
+class BulkRejectRequest(BaseModel):
+    alert_ids: List[str]
+    notes: Optional[str] = None
+
+
+class BulkVerifyRequest(BaseModel):
+    alert_ids: List[str]
+
+
 # ─── Reports ──────────────────────────────────────────────────────────────────
 
 class ReportOut(BaseModel):

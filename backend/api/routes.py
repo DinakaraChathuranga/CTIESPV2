@@ -765,13 +765,29 @@ async def bulk_approve_alerts(
 ):
     """
     Approve multiple alerts and queue report generation for each.
+
+    Enforces the same guardrails as single-approve:
+      - match_score >= 95%
+      - AI verdict must be MATCHED/APPROVED
+    Alerts that fail a guardrail are skipped (not rejected); the rest proceed.
     """
     approved_ids = []
+    skipped = []
 
     for alert_id in body.alert_ids:
         alert = await db.get(M.Alert, alert_id)
 
         if not alert or alert.status != "pending":
+            continue
+
+        score = _safe_score(alert.match_score)
+        if score < 0.95:
+            skipped.append({"id": alert_id, "reason": f"Score {score * 100:.0f}% < 95%"})
+            continue
+
+        verdict = (alert.ai_verdict or "").upper()
+        if "APPROVE" not in verdict and "MATCH" not in verdict:
+            skipped.append({"id": alert_id, "reason": "AI verification not passed"})
             continue
 
         alert.status = "approved"
@@ -790,12 +806,164 @@ async def bulk_approve_alerts(
         task = generate_report_task.delay(alert_id)
         task_ids.append(task.id)
 
-    logger.info("[Alerts] Bulk approved %d alerts by %s", len(approved_ids), current_user.username)
+    logger.info("[Alerts] Bulk approved %d / skipped %d by %s", len(approved_ids), len(skipped), current_user.username)
 
     return {
         "approved": len(approved_ids),
+        "skipped": len(skipped),
+        "skipped_details": skipped,
         "task_ids": task_ids,
-        "message": f"{len(approved_ids)} reports queued for generation",
+        "message": f"{len(approved_ids)} approved, {len(skipped)} skipped (guardrails)",
+    }
+
+
+@alerts_router.post("/bulk-reject")
+async def bulk_reject_alerts(
+    body: S.BulkRejectRequest,
+    current_user: M.User = Depends(require_reader),
+    db: AsyncSession = Depends(get_db),
+):
+    """Reject multiple pending alerts."""
+    rejected_ids = []
+
+    for alert_id in body.alert_ids:
+        alert = await db.get(M.Alert, alert_id)
+
+        if not alert or alert.status != "pending":
+            continue
+
+        alert.status = "rejected"
+        alert.reviewed_at = datetime.utcnow()
+        alert.reviewed_by = current_user.username
+        alert.declined_at = datetime.utcnow()
+        alert.restored_at = None
+
+        if body.notes:
+            alert.notes = _append_note(alert.notes, body.notes)
+
+        rejected_ids.append(alert_id)
+
+    await db.commit()
+
+    logger.info("[Alerts] Bulk rejected %d alerts by %s", len(rejected_ids), current_user.username)
+
+    return {
+        "rejected": len(rejected_ids),
+        "message": f"{len(rejected_ids)} alerts rejected",
+    }
+
+
+@alerts_router.post("/bulk-verify")
+async def bulk_verify_alerts(
+    body: S.BulkVerifyRequest,
+    current_user: M.User = Depends(require_reader),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Run AI verification concurrently on up to 10 pending alerts.
+    Does NOT approve or reject — analyst still makes the final decision.
+    """
+    from services.matching.verifier import verify_cve_asset_match
+
+    MAX_BATCH = 10
+    alert_ids = body.alert_ids[:MAX_BATCH]
+
+    eligible = []
+    alert_objects = {}
+
+    for alert_id in alert_ids:
+        alert = await db.get(M.Alert, alert_id)
+        if not alert or alert.status != "pending":
+            continue
+        score = _safe_score(alert.match_score)
+        if score < 0.80 and alert.match_method != "manual":
+            continue
+        cve = alert.cve
+        client = alert.client
+        if not cve or not client:
+            continue
+        matched = alert.matched_assets or []
+        eligible.append({
+            "id": alert_id,
+            "score": score,
+            "match_method": alert.match_method or "",
+            "cve_ids": cve.cve_ids,
+            "title": cve.title or "",
+            "description": cve.description or "",
+            "affected_products": cve.affected_products or [],
+            "cpe_strings": cve.cpe_strings or [],
+            "vuln_type": cve.vuln_type or "",
+            "asset_name": matched[0] if matched else "Unknown asset",
+            "client_name": client.name,
+        })
+        alert_objects[alert_id] = alert
+
+    if not eligible:
+        return {"verified": 0, "results": [], "message": "No eligible pending alerts (score >= 80% required)"}
+
+    sem = asyncio.Semaphore(5)
+
+    async def _verify_one(d):
+        async with sem:
+            try:
+                return await verify_cve_asset_match(
+                    cve_id=d["cve_ids"],
+                    title=d["title"],
+                    description=d["description"],
+                    affected_products=d["affected_products"],
+                    cpe_strings=d["cpe_strings"],
+                    vuln_type=d["vuln_type"],
+                    asset_name=d["asset_name"],
+                    client_name=d["client_name"],
+                    match_method=d["match_method"],
+                    match_score=d["score"],
+                )
+            except Exception as exc:
+                return {"error": str(exc)}
+
+    raw = await asyncio.gather(*[_verify_one(d) for d in eligible])
+
+    verified_count = 0
+    results_summary = []
+    now = datetime.utcnow()
+
+    for i, d in enumerate(eligible):
+        result = raw[i]
+        alert = alert_objects[d["id"]]
+        if "error" in result:
+            results_summary.append({"id": d["id"], "verdict": "ERROR", "reason": result["error"]})
+            continue
+        verdict = result.get("verdict")
+        confidence = result.get("confidence")
+        reason = result.get("reason")
+        recommended_action = result.get("recommended_action")
+        for field, value in {
+            "ai_verdict": verdict,
+            "ai_confidence": confidence,
+            "ai_reason": reason,
+            "ai_recommended_action": recommended_action,
+            "ai_verified_at": now,
+            "ai_verified_by": current_user.username,
+        }.items():
+            if hasattr(alert, field):
+                setattr(alert, field, value)
+        alert.notes = _append_note(
+            alert.notes,
+            f"[AI Verification: {verdict}] Confidence: {round(float(confidence or 0) * 100)}%. "
+            f"Reason: {reason}. Recommended Action: {recommended_action}",
+        )
+        verified_count += 1
+        results_summary.append({"id": d["id"], "verdict": verdict, "confidence": confidence, "reason": reason})
+
+    if verified_count:
+        await db.commit()
+
+    logger.info("[Alerts] Bulk verified %d alerts by %s", verified_count, current_user.username)
+
+    return {
+        "verified": verified_count,
+        "results": results_summary,
+        "message": f"{verified_count} of {len(eligible)} alerts verified",
     }
 
 

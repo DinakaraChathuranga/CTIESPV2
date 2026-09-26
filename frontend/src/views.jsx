@@ -563,7 +563,7 @@ function CVEDetailModal({ alert, onClose, toast, reload }) {
 }
 
 // ── AlertRow (list view) ───────────────────────────────────────────────────────
-function AlertRow({ alert, toast, reload }) {
+function AlertRow({ alert, toast, reload, selected, onToggle }) {
   const [working, setWorking] = useState(false);
   const [showModal, setShowModal] = useState(false);
   const cve = alert.cve || {};
@@ -578,12 +578,20 @@ function AlertRow({ alert, toast, reload }) {
   return (
     <>
       {showModal && <CVEDetailModal alert={alert} onClose={() => setShowModal(false)} toast={toast} reload={reload} />}
-      <Card style={{ transition: 'border-color .15s, background .15s' }}
+      <Card style={{ transition: 'border-color .15s, background .15s', outline: selected ? `2px solid ${T.blue}` : 'none' }}
         onMouseEnter={e => { e.currentTarget.style.borderColor = '#2a3a55'; e.currentTarget.style.background = '#131f35'; }}
         onMouseLeave={e => { e.currentTarget.style.borderColor = T.border; e.currentTarget.style.background = T.card; }}
       >
         {/* TOP ROW */}
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
+          {onToggle && (
+            <input
+              type="checkbox"
+              checked={!!selected}
+              onChange={e => { e.stopPropagation(); onToggle(alert.id); }}
+              style={{ width: 15, height: 15, cursor: 'pointer', flexShrink: 0 }}
+            />
+          )}
           <StatusDot status={alert.status} pulse={alert.status === 'pending'} />
           <Badge sev={cve.severity} />
           <span style={{ fontFamily: T.mono, fontSize: 11, color: T.red, background: '#2d0a0a', border: `1px solid ${T.red}44`, borderRadius: 4, padding: '1px 7px' }}>{cve.cve_ids || '—'}</span>
@@ -701,7 +709,7 @@ function GroupClientCard({ alert, toast, reload }) {
   );
 }
 
-function GroupCard({ group, toast, reload, bulkApprove, defaultExpanded }) {
+function GroupCard({ group, toast, reload, bulkApprove, bulkReject, defaultExpanded }) {
   const [open, setOpen] = useState(defaultExpanded);
   const pendingCount = group.counts?.pending || 0;
   const clientCount = (group.alerts || []).length;
@@ -754,7 +762,10 @@ function GroupCard({ group, toast, reload, bulkApprove, defaultExpanded }) {
           </div>
           <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
             {pendingCount > 0 && (
-              <Btn sm variant="success" onClick={e => { e.stopPropagation(); bulkApprove(group); }}>Approve All Pending</Btn>
+              <>
+                <Btn sm variant="success" onClick={e => { e.stopPropagation(); bulkApprove(group); }}>Approve All Pending</Btn>
+                <Btn sm variant="danger" onClick={e => { e.stopPropagation(); bulkReject(group); }}>Reject All Pending</Btn>
+              </>
             )}
             <span style={{ color: T.muted, fontSize: 14, transition: 'transform .2s', transform: open ? 'rotate(180deg)' : 'none', display: 'inline-block' }}>⌄</span>
           </div>
@@ -816,11 +827,75 @@ export function Alerts({ toast, onCountChange }) {
 
   useEffect(() => { alertsAPI.stats().then(s => onCountChange?.('alerts', s.pending || 0)).catch(() => {}); }, [list]);
 
+  // ── Grouped bulk actions ───────────────────────────────────────────────────
   const bulkApprove = async group => {
     const ids = (group.alerts || []).filter(a => a.status === 'pending').map(a => a.id);
     if (!ids.length) return toast('No pending alerts in this group', 'warn');
-    try { const r = await alertsAPI.bulkApprove({ alert_ids: ids, notes: 'Bulk approved from grouped CVE view.' }); toast(`${r.approved} alerts approved — reports queued`); reload(); }
-    catch (e) { toast(e.message, 'error'); }
+    try {
+      const r = await alertsAPI.bulkApprove({ alert_ids: ids, notes: 'Bulk approved from grouped CVE view.' });
+      const msg = r.skipped > 0
+        ? `${r.approved} approved, ${r.skipped} skipped (guardrails: score/AI-verify required)`
+        : `${r.approved} alerts approved — reports queued`;
+      toast(msg, r.skipped > 0 ? 'warn' : 'success');
+      reload();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+
+  const bulkReject = async group => {
+    const ids = (group.alerts || []).filter(a => a.status === 'pending').map(a => a.id);
+    if (!ids.length) return toast('No pending alerts in this group', 'warn');
+    try {
+      const r = await alertsAPI.bulkReject({ alert_ids: ids, notes: 'Bulk rejected from grouped CVE view.' });
+      toast(`${r.rejected} alerts rejected`);
+      reload();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+
+  // ── List mode multi-select ─────────────────────────────────────────────────
+  const [selectedIds, setSelectedIds] = useState(new Set());
+
+  const toggleSelect = id => setSelectedIds(prev => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+
+  const selectAll = () => setSelectedIds(new Set((list || []).map(a => a.id)));
+  const clearSelection = () => setSelectedIds(new Set());
+
+  const bulkApproveSelected = async () => {
+    const ids = [...selectedIds];
+    if (!ids.length) return;
+    try {
+      const r = await alertsAPI.bulkApprove({ alert_ids: ids });
+      const msg = r.skipped > 0
+        ? `${r.approved} approved, ${r.skipped} skipped (score < 95% or AI-verify required)`
+        : `${r.approved} approved — reports queued`;
+      toast(msg, r.skipped > 0 ? 'warn' : 'success');
+      clearSelection(); reload();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+
+  const bulkRejectSelected = async () => {
+    const ids = [...selectedIds];
+    if (!ids.length) return;
+    try {
+      const r = await alertsAPI.bulkReject({ alert_ids: ids });
+      toast(`${r.rejected} alerts rejected`);
+      clearSelection(); reload();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+
+  const bulkVerifySelected = async () => {
+    const ids = [...selectedIds].slice(0, 10);
+    if (!ids.length) return;
+    try {
+      const r = await alertsAPI.bulkVerify({ alert_ids: ids });
+      const verdicts = (r.results || []).reduce((acc, x) => { acc[x.verdict] = (acc[x.verdict] || 0) + 1; return acc; }, {});
+      const summary = Object.entries(verdicts).map(([v, n]) => `${n} ${v}`).join(', ');
+      toast(`${r.verified} verified: ${summary || 'done'}`, 'success');
+      clearSelection(); reload();
+    } catch (e) { toast(e.message, 'error'); }
   };
 
   const activeFilters = [status, severity, search, minScore ? `${minScore}%` : '', kevOnly ? 'KEV' : '', clientId, matchMethod, dateFrom, dateTo].filter(Boolean).length;
@@ -972,7 +1047,7 @@ export function Alerts({ toast, onCountChange }) {
       ) : mode === 'grouped' ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {(list || []).map(group => (
-            <GroupCard key={`${group.cve_id}-${expandKey}`} group={group} toast={toast} reload={reload} bulkApprove={bulkApprove} defaultExpanded={allExpanded} />
+            <GroupCard key={`${group.cve_id}-${expandKey}`} group={group} toast={toast} reload={reload} bulkApprove={bulkApprove} bulkReject={bulkReject} defaultExpanded={allExpanded} />
           ))}
           {!(list || []).length && (
             status === 'pending'
@@ -982,7 +1057,38 @@ export function Alerts({ toast, onCountChange }) {
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {(list || []).map(a => <AlertRow key={a.id} alert={a} toast={toast} reload={reload} />)}
+          {/* Multi-select toolbar */}
+          {selectedIds.size > 0 && (
+            <div style={{
+              position: 'sticky', top: 8, zIndex: 20,
+              background: T.card, border: `1px solid ${T.blue}`,
+              borderRadius: 8, padding: '10px 16px',
+              display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap',
+              boxShadow: `0 0 12px ${T.blue}33`,
+            }}>
+              <span style={{ fontFamily: T.mono, fontSize: 12, color: T.blue, fontWeight: 700 }}>
+                {selectedIds.size} selected
+              </span>
+              <div style={{ width: 1, height: 16, background: T.border }} />
+              <Btn sm variant="success" onClick={bulkApproveSelected}>Approve</Btn>
+              <Btn sm variant="danger" onClick={bulkRejectSelected}>Reject</Btn>
+              <Btn sm variant="blue" onClick={bulkVerifySelected}>AI Verify</Btn>
+              <div style={{ flex: 1 }} />
+              <Btn sm variant="ghost" onClick={selectAll}>Select All</Btn>
+              <Btn sm variant="ghost" onClick={clearSelection}>✕ Clear</Btn>
+            </div>
+          )}
+          {/* Select-all row when nothing selected */}
+          {selectedIds.size === 0 && (list || []).length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '2px 4px' }}>
+              <input type="checkbox" onChange={selectAll} style={{ width: 15, height: 15, cursor: 'pointer' }} title="Select all" />
+              <span style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>Select all {(list || []).length}</span>
+            </div>
+          )}
+          {(list || []).map(a => (
+            <AlertRow key={a.id} alert={a} toast={toast} reload={reload}
+              selected={selectedIds.has(a.id)} onToggle={toggleSelect} />
+          ))}
           {!(list || []).length && (
             status === 'pending'
               ? <Empty icon="🎉" message="No pending alerts — great job!" />
