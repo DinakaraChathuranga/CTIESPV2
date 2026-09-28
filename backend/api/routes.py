@@ -888,7 +888,7 @@ async def list_alert_batches(
             M.Alert.batch_label,
             func.count(M.Alert.id).label("total"),
             func.sum(
-                func.cast(M.Alert.status == "pending", M.Alert.match_score.type)
+                case((M.Alert.status == "pending", 1), else_=0)
             ).label("pending_raw"),
             func.min(M.Alert.created_at).label("first_at"),
         )
@@ -1134,7 +1134,7 @@ async def bulk_verify_alerts(
     for i, d in enumerate(eligible):
         result = raw[i]
         alert = alert_objects[d["id"]]
-        if "error" in result:
+        if result.get("error"):
             results_summary.append({"id": d["id"], "verdict": "ERROR", "reason": result["error"]})
             continue
         verdict = result.get("verdict")
@@ -1148,6 +1148,7 @@ async def bulk_verify_alerts(
             "ai_recommended_action": recommended_action,
             "ai_verified_at": now,
             "ai_verified_by": current_user.username,
+            "ai_model": settings.OPENAI_MODEL,
         }.items():
             if hasattr(alert, field):
                 setattr(alert, field, value)
