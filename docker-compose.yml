@@ -103,6 +103,8 @@ services:
     container_name: cti_frontend
     ports:
       - "443:80"
+    volumes:
+      - ./frontend/dist:/usr/share/nginx/html
     depends_on:
       - backend
 

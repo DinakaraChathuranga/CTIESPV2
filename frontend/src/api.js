@@ -168,3 +168,13 @@ export const notificationsAPI = {
   test:   ()             => http.post('/notifications/test'),
 };
 
+// ── Patch Tuesday API ─────────────────────────────────────────────────────────
+export const patchTuesdayAPI = {
+  // formData: FormData with subject, body, test, client_ids (multiple), optional pdf
+  send:    (formData) => http.post('/patch-tuesday/send', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 300000,   // 5 min — each client sends a separate Graph API call
+  }),
+  history: (limit = 50) => http.get('/patch-tuesday/sends', { params: { limit } }),
+};
+

@@ -8,6 +8,7 @@ import {
 } from './ui.jsx';
 import {
   clientsAPI, cvesAPI, alertsAPI, reportsAPI, samplesAPI, systemAPI, authAPI, notificationsAPI,
+  patchTuesdayAPI,
 } from './api.js';
 
 const fmt = d => d ? format(new Date(d), 'dd MMM yyyy HH:mm') : '—';
@@ -1937,6 +1938,380 @@ export function Notifications({ toast }) {
           {!(list || []).length && <Empty icon="!" message="No notification recipients configured yet." />}
         </div>
       )}
+    </div>
+  );
+}
+
+
+// ── Patch Tuesday: bulk client bulletin composer ──────────────────────────────
+
+const PT_DEFAULT_BODY = `Hi Team,
+
+Microsoft has released its [MONTH YEAR] Patch Tuesday security updates, addressing [TOTAL] vulnerabilities, including [N] Critical and [N] Important vulnerabilities. The updates cover a broad range of Microsoft products and services, including Windows, Windows Server, Active Directory, Exchange Server, SharePoint Server, SQL Server, Azure, and developer tools.
+
+[Describe any actively-exploited zero-days / CISA KEV entries here, e.g.:]
+- CVE-XXXX-XXXXX – [title]
+- CVE-XXXX-XXXXX – [title]
+
+[Call out notable Critical / network-reachable RCEs here with CVSS scores.]
+
+Organisations should prioritise vulnerabilities based on active exploitation, exposure, severity, and business criticality. Applying these updates promptly will help reduce the risk of exploitation and protect enterprise environments.`;
+
+export function PatchTuesday({ toast }) {
+  const [subject,     setSubject]     = useState('[MONTH YEAR] Patch Tuesday Security Updates');
+  const [body,        setBody]        = useState(PT_DEFAULT_BODY);
+  const [pdfFile,     setPdfFile]     = useState(null);
+  const [selectedIds, setSelectedIds] = useState(new Set());
+  const [testSending, setTestSending] = useState(false);
+  const [sending,     setSending]     = useState(false);
+  const [results,     setResults]     = useState(null);
+  const [showConfirm, setShowConfirm] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+
+  const { data: clients, loading: clientsLoading }      = useAsync(() => clientsAPI.list(), []);
+  const { data: historyData, reload: reloadHistory }    = useAsync(() => patchTuesdayAPI.history(50), []);
+
+  const allSelected = !!(clients && clients.length > 0 && selectedIds.size === clients.length);
+
+  const toggleAll = () => {
+    if (allSelected) setSelectedIds(new Set());
+    else setSelectedIds(new Set((clients || []).map(c => c.id)));
+  };
+
+  const toggleClient = id => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+
+  const selectedClients = (clients || []).filter(c => selectedIds.has(c.id));
+
+  const handlePdf = e => {
+    const f = e.target.files?.[0] || null;
+    if (!f) { setPdfFile(null); return; }
+    if (!f.type.includes('pdf') && !f.name.toLowerCase().endsWith('.pdf')) {
+      toast('Only PDF files are accepted', 'error');
+      e.target.value = '';
+      return;
+    }
+    if (f.size > 3 * 1024 * 1024) {
+      toast(`PDF is ${Math.round(f.size / 1024)} KB — exceeds the 3 MB limit`, 'error');
+      e.target.value = '';
+      return;
+    }
+    setPdfFile(f);
+  };
+
+  const doSend = async (testMode) => {
+    if (!subject.trim()) return toast('Subject cannot be empty', 'error');
+    if (!body.trim())    return toast('Message body cannot be empty', 'error');
+    if (!testMode && selectedIds.size === 0) return toast('Select at least one client', 'error');
+
+    const fd = new FormData();
+    fd.append('subject', subject.trim());
+    fd.append('body',    body.trim());
+    fd.append('test',    testMode ? 'true' : 'false');
+    if (!testMode) selectedClients.forEach(c => fd.append('client_ids', c.id));
+    if (pdfFile) fd.append('pdf', pdfFile);
+
+    testMode ? setTestSending(true) : setSending(true);
+    setResults(null);
+    try {
+      const r = await patchTuesdayAPI.send(fd);
+      setResults({ test: testMode, ...r });
+      reloadHistory();
+      if (r.ok) toast(testMode ? 'Test email sent' : `Sent to ${r.sent} client(s)`, 'success');
+      else      toast(`${r.failed} send(s) failed — see results below`, 'error');
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      testMode ? setTestSending(false) : setSending(false);
+      setShowConfirm(false);
+    }
+  };
+
+  return (
+    <div className="slide-in" style={{ padding: 32 }}>
+      <SectionHead
+        title="Patch Tuesday Bulletin"
+        sub="Compose and send a bulk security bulletin to selected clients via Microsoft Graph. Each client receives an individual email — one failure does not block others."
+      />
+
+      {/* ── Compose ── */}
+      <Card style={{ marginBottom: 18 }}>
+        <div style={{ fontFamily: T.head, fontSize: 13, color: T.text, fontWeight: 700, marginBottom: 16 }}>
+          Compose Message
+        </div>
+
+        <div style={{ marginBottom: 14 }}>
+          <Lbl>Subject *</Lbl>
+          <Inp
+            value={subject}
+            onChange={e => setSubject(e.target.value)}
+            placeholder="[MONTH YEAR] Patch Tuesday Security Updates"
+          />
+        </div>
+
+        <div style={{ marginBottom: 16 }}>
+          <Lbl>Message Body *</Lbl>
+          <Textarea
+            value={body}
+            onChange={e => setBody(e.target.value)}
+            rows={20}
+            style={{ fontFamily: T.mono, fontSize: 12, lineHeight: 1.75 }}
+          />
+        </div>
+
+        <div>
+          <Lbl>PDF Attachment (optional)</Lbl>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <label style={{
+              display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer',
+              background: T.surface, border: `1px solid ${T.border}`, borderRadius: 6,
+              padding: '7px 14px', fontFamily: T.head, fontSize: 13, color: T.subtle,
+              transition: 'border-color .12s',
+            }}>
+              <input type="file" accept=".pdf,application/pdf" onChange={handlePdf} style={{ display: 'none' }} />
+              📎 Choose PDF…
+            </label>
+
+            {pdfFile ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontFamily: T.mono, fontSize: 12, color: T.green }}>
+                  ✓ {pdfFile.name} ({Math.round(pdfFile.size / 1024)} KB)
+                </span>
+                <Btn sm variant="danger" onClick={() => setPdfFile(null)}>✕ Remove</Btn>
+              </div>
+            ) : (
+              <span style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>No file chosen</span>
+            )}
+          </div>
+          <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginTop: 6 }}>
+            PDF only · max 3 MB (Microsoft Graph inline attachment limit — larger files will be rejected)
+          </div>
+        </div>
+      </Card>
+
+      {/* ── Client selection ── */}
+      <Card style={{ marginBottom: 18 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+          <div style={{ fontFamily: T.head, fontSize: 13, color: T.text, fontWeight: 700 }}>
+            Select Recipients
+            {selectedIds.size > 0 && (
+              <span style={{ fontFamily: T.mono, fontSize: 11, color: T.blue, marginLeft: 10 }}>
+                {selectedIds.size} selected
+              </span>
+            )}
+          </div>
+          <Btn sm onClick={toggleAll}>
+            {allSelected ? 'Deselect All' : `Select All (${(clients || []).length})`}
+          </Btn>
+        </div>
+
+        {clientsLoading ? (
+          <LoadingPage message="Loading clients…" />
+        ) : !(clients || []).length ? (
+          <Empty icon="◈" message="No clients found. Add clients first." />
+        ) : (
+          <div style={{ maxHeight: 300, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 5, paddingRight: 4 }}>
+            {(clients || []).map(c => {
+              const checked = selectedIds.has(c.id);
+              return (
+                <div
+                  key={c.id}
+                  onClick={() => toggleClient(c.id)}
+                  style={{
+                    display: 'flex', alignItems: 'center', gap: 12,
+                    padding: '9px 12px', borderRadius: 7, cursor: 'pointer',
+                    border: `1px solid ${checked ? T.blue + '66' : T.border}`,
+                    background: checked ? T.blue + '12' : T.surface,
+                    transition: 'all .1s',
+                  }}
+                >
+                  <div style={{
+                    width: 16, height: 16, borderRadius: 4, flexShrink: 0,
+                    border: `2px solid ${checked ? T.blue : T.muted + '88'}`,
+                    background: checked ? T.blue : 'transparent',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    transition: 'all .1s',
+                  }}>
+                    {checked && <span style={{ color: '#fff', fontSize: 9, fontWeight: 800, lineHeight: 1 }}>✓</span>}
+                  </div>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontFamily: T.head, fontSize: 13, color: T.text, fontWeight: checked ? 600 : 400 }}>
+                      {c.name}
+                      {c.company && <span style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginLeft: 8 }}>{c.company}</span>}
+                    </div>
+                    <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      TO: {c.email}
+                      {c.email_cc && <span style={{ marginLeft: 10 }}>CC: {c.email_cc}</span>}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Card>
+
+      {/* ── Action buttons ── */}
+      <div style={{ display: 'flex', gap: 10, marginBottom: 24, flexWrap: 'wrap', alignItems: 'center' }}>
+        <Btn variant="teal" loading={testSending} onClick={() => doSend(true)}>
+          Send test to dinakaran@mitesp.com
+        </Btn>
+        <Btn
+          variant="primary"
+          loading={sending}
+          disabled={selectedIds.size === 0}
+          onClick={() => setShowConfirm(true)}
+        >
+          Send to {selectedIds.size || 0} selected client{selectedIds.size !== 1 ? 's' : ''} →
+        </Btn>
+        {selectedIds.size === 0 && (
+          <span style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>
+            Select at least one client to enable bulk send
+          </span>
+        )}
+      </div>
+
+      {/* ── Confirmation modal ── */}
+      {showConfirm && (
+        <Modal title={`Confirm: send to ${selectedClients.length} client${selectedClients.length !== 1 ? 's' : ''}`} onClose={() => setShowConfirm(false)} width={580}>
+          <div style={{ fontFamily: T.mono, fontSize: 12, color: T.muted, marginBottom: 4 }}>
+            Subject: <span style={{ color: T.text }}>{subject}</span>
+          </div>
+          {!pdfFile && (
+            <div style={{ fontFamily: T.mono, fontSize: 11, color: T.orange, marginBottom: 12, marginTop: 8 }}>
+              ⚠ No PDF attached — this will send the text body only.
+            </div>
+          )}
+          {pdfFile && (
+            <div style={{ fontFamily: T.mono, fontSize: 11, color: T.green, marginBottom: 12, marginTop: 8 }}>
+              📎 Attachment: {pdfFile.name} ({Math.round(pdfFile.size / 1024)} KB)
+            </div>
+          )}
+          <div style={{ fontFamily: T.head, fontSize: 12, color: T.muted, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 8 }}>
+            Recipients
+          </div>
+          <div style={{ maxHeight: 320, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 22 }}>
+            {selectedClients.map(c => (
+              <div key={c.id} style={{
+                padding: '9px 12px', borderRadius: 7,
+                background: T.surface, border: `1px solid ${T.border}`,
+              }}>
+                <div style={{ fontFamily: T.head, fontSize: 13, color: T.text, fontWeight: 600 }}>{c.name}</div>
+                <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginTop: 3 }}>
+                  TO: {c.email}
+                  {c.email_cc && <span style={{ marginLeft: 10 }}>CC: {c.email_cc}</span>}
+                </div>
+              </div>
+            ))}
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <Btn variant="primary" loading={sending} onClick={() => doSend(false)}>
+              Send now
+            </Btn>
+            <Btn variant="ghost" onClick={() => setShowConfirm(false)}>Cancel</Btn>
+          </div>
+        </Modal>
+      )}
+
+      {/* ── Per-client results ── */}
+      {results && (
+        <Card style={{ marginBottom: 18, borderColor: results.ok ? T.green + '55' : T.orange + '55' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+            <div style={{ fontFamily: T.head, fontSize: 14, color: T.text, fontWeight: 700 }}>
+              {results.test
+                ? 'Test Send Result'
+                : `Send Results — ${results.sent} sent · ${results.failed} failed`}
+            </div>
+            <Btn sm onClick={() => setResults(null)}>✕ Dismiss</Btn>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+            {(results.results || []).map((r, i) => (
+              <div key={i} style={{
+                display: 'flex', alignItems: 'flex-start', gap: 12, padding: '9px 12px', borderRadius: 6,
+                background: T.surface,
+                border: `1px solid ${r.success ? T.green + '44' : T.red + '44'}`,
+              }}>
+                <span style={{ color: r.success ? T.green : T.red, fontSize: 15, flexShrink: 0, marginTop: 1 }}>
+                  {r.success ? '✓' : '✗'}
+                </span>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontFamily: T.head, fontSize: 13, color: r.success ? T.green : T.red, fontWeight: 600 }}>
+                    {r.client_name}
+                  </div>
+                  <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginTop: 2 }}>
+                    {r.email}
+                  </div>
+                  {r.error && (
+                    <div style={{ fontFamily: T.mono, fontSize: 10, color: T.red, marginTop: 4, wordBreak: 'break-word' }}>
+                      {r.error}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {/* ── Send history ── */}
+      <Card>
+        <div
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', marginBottom: showHistory ? 14 : 0 }}
+          onClick={() => setShowHistory(v => !v)}
+        >
+          <div style={{ fontFamily: T.head, fontSize: 13, color: T.text, fontWeight: 700 }}>
+            Send History
+            {historyData && historyData.length > 0 && (
+              <span style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginLeft: 8 }}>
+                ({historyData.length} entries)
+              </span>
+            )}
+          </div>
+          <span style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>{showHistory ? '▲ hide' : '▼ show'}</span>
+        </div>
+
+        {showHistory && (
+          historyData && historyData.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              {historyData.map(r => (
+                <div key={r.id} style={{
+                  display: 'flex', alignItems: 'center', gap: 10, padding: '7px 10px',
+                  borderRadius: 6, background: T.surface,
+                  border: `1px solid ${r.success ? T.green + '22' : T.red + '22'}`,
+                }}>
+                  <span style={{ color: r.success ? T.green : T.red, fontSize: 13, flexShrink: 0 }}>
+                    {r.success ? '✓' : '✗'}
+                  </span>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontFamily: T.head, fontSize: 12, color: T.text, display: 'flex', alignItems: 'center', gap: 6 }}>
+                      {r.client_name}
+                      {r.is_test && (
+                        <span style={{ fontFamily: T.mono, fontSize: 9, color: T.muted, background: T.border, borderRadius: 3, padding: '1px 5px' }}>
+                          TEST
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginTop: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {r.subject}
+                    </div>
+                  </div>
+                  <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, flexShrink: 0, textAlign: 'right' }}>
+                    <div>{fmt(r.sent_at)}</div>
+                    <div style={{ marginTop: 2 }}>{r.triggered_by}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <Empty icon="📭" message="No sends yet." />
+          )
+        )}
+      </Card>
     </div>
   );
 }
