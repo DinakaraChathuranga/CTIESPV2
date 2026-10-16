@@ -13,7 +13,7 @@ from typing import Optional, List
 
 import httpx
 import redis
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, UploadFile, File
+from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Query, UploadFile, File
 from fastapi.responses import FileResponse
 from sqlalchemy import case, desc, func, select, cast, String, or_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1539,27 +1539,66 @@ async def regenerate_report(
     }
 
 
-def _send_report_email(report: M.Report) -> None:
+def _acquire_graph_token() -> str:
+    """Acquire an OAuth2 access token for Microsoft Graph using client credentials."""
     import msal
-    import json
-    import urllib.request
-    import urllib.error
-
-    data        = report.report_data or {}
-    client_name = report.client.name if report.client else "Client"
-    subject     = f"[CTI Advisory] {data.get('title', report.alert_number)} — {data.get('severity', 'HIGH')}"
-    html_body   = _build_email_html(data, report.alert_number, client_name)
-
     app = msal.ConfidentialClientApplication(
         settings.SMTP_CLIENT_ID,
         authority=f"https://login.microsoftonline.com/{settings.SMTP_TENANT_ID}",
         client_credential=settings.SMTP_CLIENT_SECRET,
     )
-    result = app.acquire_token_for_client(
-        scopes=["https://graph.microsoft.com/.default"]
-    )
+    result = app.acquire_token_for_client(scopes=["https://graph.microsoft.com/.default"])
     if "access_token" not in result:
         raise RuntimeError(f"OAuth2 token error: {result.get('error_description', result)}")
+    return result["access_token"]
+
+
+def _graph_send_mail(
+    access_token: str,
+    to_recipients: list,
+    cc_recipients: list,
+    subject: str,
+    html_body: str,
+    attachments: Optional[list] = None,
+) -> None:
+    """
+    Dispatch a single sendMail call to Microsoft Graph.
+
+    attachments: list of Graph fileAttachment dicts, each with keys:
+      @odata.type, name, contentType, contentBytes (base64 string)
+    Omit or pass None for emails with no attachment (advisory sends).
+    """
+    import json
+    import urllib.request
+    import urllib.error
+
+    message: dict = {
+        "subject": subject,
+        "body": {"contentType": "HTML", "content": html_body},
+        "toRecipients": to_recipients,
+        "ccRecipients": cc_recipients,
+    }
+    if attachments:
+        message["attachments"] = attachments
+
+    url = f"https://graph.microsoft.com/v1.0/users/{settings.SMTP_USER}/sendMail"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"message": message}).encode("utf-8"),
+        headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Graph API error {e.code}: {e.read().decode()}")
+
+
+def _send_report_email(report: M.Report) -> None:
+    data        = report.report_data or {}
+    client_name = report.client.name if report.client else "Client"
+    subject     = f"[CTI Advisory] {data.get('title', report.alert_number)} — {data.get('severity', 'HIGH')}"
+    html_body   = _build_email_html(data, report.alert_number, client_name)
 
     client_email = report.client.email if report.client else None
     if not client_email:
@@ -1570,42 +1609,15 @@ def _send_report_email(report: M.Report) -> None:
         for addr in client_email.split(",")
         if addr.strip()
     ]
-
     cc_recipients = [
         {"emailAddress": {"address": addr.strip()}}
         for addr in (getattr(report.client, "email_cc", "") or "").split(",")
         if addr.strip()
     ]
 
-    email_payload = {
-        "message": {
-            "subject": subject,
-            "body": {"contentType": "HTML", "content": html_body},
-            "toRecipients": to_recipients,
-            "ccRecipients": cc_recipients,
-        }
-    }
-
-    url     = f"https://graph.microsoft.com/v1.0/users/{settings.SMTP_USER}/sendMail"
-    headers = {
-        "Authorization": f"Bearer {result['access_token']}",
-        "Content-Type":  "application/json",
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(email_payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        urllib.request.urlopen(req)
-        logger.info(
-            "[Email] Report %s sent to %s",
-            report.alert_number,
-            client_email,
-        )
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Graph API error {e.code}: {e.read().decode()}")
+    token = _acquire_graph_token()
+    _graph_send_mail(token, to_recipients, cc_recipients, subject, html_body)
+    logger.info("[Email] Report %s sent to %s", report.alert_number, client_email)
 
 def _build_email_html(data: dict, alert_number: str, client_name: str) -> str:
     import base64, pathlib as _pl, re
@@ -2137,3 +2149,283 @@ async def _last_poll_time(db: AsyncSession, source: str):
         return row.run_at
 
     return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PATCH TUESDAY
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# Graph API hard limit for inline base64 attachments via the simple sendMail path.
+# Above this size the request is rejected by the API. The upload-session path
+# would handle larger files but is significantly more complex; reject early
+# with a clear message so the user can reduce the file size.
+_PT_PDF_MAX_BYTES = 3 * 1024 * 1024  # 3 MB
+
+# Fixed test recipient — never send to real clients during development.
+_PT_TEST_EMAIL = "dinakaran@mitesp.com"
+
+
+def _build_patch_tuesday_html(subject: str, body_text: str) -> str:
+    """
+    Branded HTML for Patch Tuesday bulletins.
+    Reuses the same logo embed, colour palette, and footer as advisory emails.
+    """
+    import base64
+    import pathlib as _pl
+    from datetime import datetime
+
+    logo_path = _pl.Path(__file__).parent.parent / "static" / "MIT_LOGO.png"
+    if logo_path.exists():
+        b64 = base64.b64encode(logo_path.read_bytes()).decode()
+        logo_src = f"data:image/png;base64,{b64}"
+    else:
+        logo_src = ""
+
+    date_str   = datetime.now().strftime("%B %d, %Y")
+    body_html  = "<br>".join(line for line in body_text.splitlines())
+    logo_tag   = (
+        f'<img src="{logo_src}" alt="Millennium IT ESP" height="40" style="display:block;">'
+        if logo_src else ""
+    )
+
+    return f"""\
+<!DOCTYPE html><html><body style="margin:0;padding:0;background:#f4f6f8;font-family:Arial,sans-serif;">
+<table width="100%" cellspacing="0" cellpadding="0" style="background:#f4f6f8;padding:24px 0;">
+<tr><td align="center">
+  <table width="640" cellspacing="0" cellpadding="0"
+    style="background:#fff;border:1px solid #d9dee5;border-top:6px solid #d71920;">
+    <tr><td style="padding:20px 30px;border-bottom:1px solid #e5e7eb;">
+      <table width="100%" cellspacing="0" cellpadding="0"><tr>
+        <td>{logo_tag}</td>
+        <td align="right" style="font-family:Arial,sans-serif;font-size:11px;color:#6b7280;">
+          Security Advisory<br>{date_str}
+        </td>
+      </tr></table>
+    </td></tr>
+    <tr><td style="padding:24px 30px 10px;">
+      <div style="font-size:11px;color:#6b7280;text-transform:uppercase;letter-spacing:1px;font-weight:bold;margin-bottom:6px;">
+        Patch Tuesday Bulletin — Millennium IT ESP CTI
+      </div>
+      <h1 style="margin:0;font-size:22px;color:#111827;font-family:Arial,sans-serif;">{subject}</h1>
+    </td></tr>
+    <tr><td style="padding:14px 30px 30px;font-size:14px;line-height:22px;color:#374151;font-family:Arial,sans-serif;">
+      <p style="margin:0;">{body_html}</p>
+    </td></tr>
+    <tr><td style="padding:16px 30px;background:#111827;color:#e5e7eb;font-size:12px;font-family:Arial,sans-serif;">
+      This bulletin is issued by the Millennium IT ESP Cyber Threat Intelligence team.<br>
+      For queries, contact your designated security analyst.
+    </td></tr>
+  </table>
+</td></tr></table>
+</body></html>"""
+
+
+def _send_patch_tuesday_single(
+    to_addresses: list,
+    cc_addresses: list,
+    subject: str,
+    html_body: str,
+    pdf_bytes: Optional[bytes],
+    pdf_filename: Optional[str],
+) -> None:
+    """
+    Sync helper (runs in executor). Acquires a fresh token and dispatches one
+    Graph sendMail for a single recipient set.  Called once per client so a
+    failure for one client does not block the others.
+    """
+    import base64
+
+    token = _acquire_graph_token()
+
+    to_r = [{"emailAddress": {"address": a}} for a in to_addresses]
+    cc_r = [{"emailAddress": {"address": a}} for a in cc_addresses]
+
+    attachments = None
+    if pdf_bytes and pdf_filename:
+        attachments = [{
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "name": pdf_filename,
+            "contentType": "application/pdf",
+            "contentBytes": base64.b64encode(pdf_bytes).decode(),
+        }]
+
+    _graph_send_mail(token, to_r, cc_r, subject, html_body, attachments)
+
+
+patch_tuesday_router = APIRouter(prefix="/patch-tuesday", tags=["Patch Tuesday"])
+
+
+@patch_tuesday_router.post("/send", response_model=dict)
+async def patch_tuesday_send(
+    subject: str = Form(...),
+    body: str = Form(...),
+    client_ids: List[str] = Form(default=[]),
+    test: bool = Form(default=False),
+    pdf: Optional[UploadFile] = File(default=None),
+    current_user: M.User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Manual Patch Tuesday bulk send.
+
+    Accepts: subject, body (plain text), list of client IDs, optional PDF
+    attachment (≤ 3 MB), and a test flag.
+
+    When test=true  → sends only to dinakaran@mitesp.com regardless of client_ids.
+    When test=false → sends to each selected client's TO + CC addresses.
+
+    One client failing does NOT abort the rest.  A per-client result array is
+    always returned so the caller knows exactly who received the email.
+    """
+    # ── Validate body ─────────────────────────────────────────────────────────
+    if not body.strip():
+        raise HTTPException(400, "Message body cannot be empty")
+
+    if not subject.strip():
+        raise HTTPException(400, "Subject cannot be empty")
+
+    # ── Validate Graph config ─────────────────────────────────────────────────
+    if not (settings.SMTP_USER and settings.SMTP_CLIENT_ID and settings.SMTP_CLIENT_SECRET):
+        raise HTTPException(400, "Email (Graph API) is not configured on this server")
+
+    # ── Validate PDF (optional) ───────────────────────────────────────────────
+    pdf_bytes: Optional[bytes] = None
+    pdf_filename: Optional[str] = None
+
+    if pdf and pdf.filename:
+        pdf_bytes = await pdf.read()
+        pdf_filename = pdf.filename
+
+        if len(pdf_bytes) > _PT_PDF_MAX_BYTES:
+            size_kb = len(pdf_bytes) // 1024
+            raise HTTPException(
+                400,
+                f"PDF is {size_kb} KB, which exceeds the 3 MB limit. "
+                "Microsoft Graph's simple sendMail path rejects inline base64 "
+                "attachments larger than ~3–4 MB. Please reduce the file size "
+                "before uploading.",
+            )
+
+        # Check PDF magic bytes (%PDF)
+        if not pdf_bytes[:4] == b"%PDF":
+            raise HTTPException(400, "Attachment must be a PDF file")
+
+    # ── Build HTML ────────────────────────────────────────────────────────────
+    html_body = _build_patch_tuesday_html(subject, body)
+
+    # ── Determine targets ─────────────────────────────────────────────────────
+    if test:
+        targets = [{
+            "client_id":   None,
+            "client_name": f"Test ({_PT_TEST_EMAIL})",
+            "to":          [_PT_TEST_EMAIL],
+            "cc":          [],
+        }]
+    else:
+        if not client_ids:
+            raise HTTPException(400, "Select at least one client")
+
+        result = await db.execute(
+            select(M.Client).where(M.Client.id.in_(client_ids))
+        )
+        clients = list(result.scalars().all())
+        if not clients:
+            raise HTTPException(404, "No matching clients found for the given IDs")
+
+        targets = []
+        for c in clients:
+            to_addrs = [a.strip() for a in c.email.split(",") if a.strip()]
+            cc_addrs = [a.strip() for a in (c.email_cc or "").split(",") if a.strip()]
+            targets.append({
+                "client_id":   c.id,
+                "client_name": c.name,
+                "to":          to_addrs,
+                "cc":          cc_addrs,
+            })
+
+    # ── Send + log (partial-failure safe) ────────────────────────────────────
+    loop    = asyncio.get_event_loop()
+    results = []
+
+    for target in targets:
+        try:
+            await loop.run_in_executor(
+                None,
+                _send_patch_tuesday_single,
+                target["to"],
+                target["cc"],
+                subject,
+                html_body,
+                pdf_bytes,
+                pdf_filename,
+            )
+            success      = True
+            error_detail = None
+            logger.info(
+                "[PatchTuesday] Sent '%s' → %s (%s) by %s",
+                subject, target["client_name"], ", ".join(target["to"]),
+                current_user.username,
+            )
+        except Exception as exc:
+            success      = False
+            error_detail = str(exc)
+            logger.error(
+                "[PatchTuesday] Failed → %s: %s",
+                target["client_name"], exc,
+            )
+
+        log_entry = M.PatchTuesdaySend(
+            subject         = subject,
+            client_id       = target["client_id"],
+            client_name     = target["client_name"],
+            recipient_email = ", ".join(target["to"]),
+            success         = success,
+            error_detail    = error_detail,
+            triggered_by    = current_user.username,
+            is_test         = test,
+        )
+        db.add(log_entry)
+        await db.commit()
+
+        results.append({
+            "client_id":   target["client_id"],
+            "client_name": target["client_name"],
+            "email":       ", ".join(target["to"]),
+            "success":     success,
+            "error":       error_detail,
+        })
+
+    return {
+        "ok":      all(r["success"] for r in results),
+        "test":    test,
+        "sent":    sum(1 for r in results if r["success"]),
+        "failed":  sum(1 for r in results if not r["success"]),
+        "results": results,
+    }
+
+
+@patch_tuesday_router.get("/sends", response_model=list)
+async def patch_tuesday_history(
+    limit: int = Query(default=100, le=500),
+    _: M.User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return the most recent Patch Tuesday send log entries, newest first."""
+    q      = select(M.PatchTuesdaySend).order_by(desc(M.PatchTuesdaySend.sent_at)).limit(limit)
+    result = await db.execute(q)
+    rows   = result.scalars().all()
+    return [
+        {
+            "id":              r.id,
+            "sent_at":         r.sent_at.isoformat(),
+            "subject":         r.subject,
+            "client_id":       r.client_id,
+            "client_name":     r.client_name,
+            "recipient_email": r.recipient_email,
+            "success":         r.success,
+            "error_detail":    r.error_detail,
+            "triggered_by":    r.triggered_by,
+            "is_test":         r.is_test,
+        }
+        for r in rows
+    ]

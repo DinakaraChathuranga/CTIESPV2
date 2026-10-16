@@ -236,3 +236,22 @@ class NotificationRecipient(Base):
     enabled:           Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at:        Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
+
+# ─── Patch Tuesday send log ───────────────────────────────────────────────────
+
+class PatchTuesdaySend(Base):
+    __tablename__ = "patch_tuesday_sends"
+
+    id:              Mapped[str]           = mapped_column(String(36), primary_key=True, default=new_uuid)
+    sent_at:         Mapped[datetime]      = mapped_column(DateTime, default=now, index=True)
+    subject:         Mapped[str]           = mapped_column(String(500), nullable=False)
+    client_id:       Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("clients.id", ondelete="SET NULL"), nullable=True
+    )
+    client_name:     Mapped[str]           = mapped_column(String(255), nullable=False)
+    recipient_email: Mapped[str]           = mapped_column(String(500), nullable=False)
+    success:         Mapped[bool]          = mapped_column(Boolean, nullable=False, default=False)
+    error_detail:    Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    triggered_by:    Mapped[str]           = mapped_column(String(255), nullable=False)
+    is_test:         Mapped[bool]          = mapped_column(Boolean, nullable=False, default=False)
+
