@@ -983,9 +983,6 @@ export function Alerts({ toast, onCountChange }) {
   const [dismissing, setDismissing] = useState(false);
 
   useEffect(() => { clientsAPI.list().then(setClients).catch(() => setClients([])); }, []);
-  useEffect(() => {
-    alertsAPI.batches().then(d => setBatches(Array.isArray(d) ? d : [])).catch(() => setBatches([]));
-  }, [list]);
 
   const params = {
     status: status || undefined,
@@ -1005,6 +1002,10 @@ export function Alerts({ toast, onCountChange }) {
     () => mode === 'grouped' ? alertsAPI.grouped(params) : alertsAPI.list({ ...params, limit: 300 }),
     [mode, status, severity, search, minScore, kevOnly, clientId, matchMethod, dateFrom, dateTo, sortBy, sortDir, batchId],
   );
+
+  useEffect(() => {
+    alertsAPI.batches().then(d => setBatches(Array.isArray(d) ? d : [])).catch(() => setBatches([]));
+  }, [list]);
 
   useEffect(() => { alertsAPI.stats().then(s => onCountChange?.('alerts', s.pending || 0)).catch(() => {}); }, [list]);
 
@@ -1206,7 +1207,7 @@ export function Alerts({ toast, onCountChange }) {
               type="date"
               value={dateFrom}
               onChange={e => setDateFrom(e.target.value)}
-              style={{ fontFamily: T.mono, fontSize: 12, background: T.surface, color: T.fg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', outline: 'none' }}
+              style={{ fontFamily: T.mono, fontSize: 12, background: T.surface, color: T.text, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', outline: 'none' }}
             />
           </div>
 
@@ -1216,7 +1217,7 @@ export function Alerts({ toast, onCountChange }) {
               type="date"
               value={dateTo}
               onChange={e => setDateTo(e.target.value)}
-              style={{ fontFamily: T.mono, fontSize: 12, background: T.surface, color: T.fg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', outline: 'none' }}
+              style={{ fontFamily: T.mono, fontSize: 12, background: T.surface, color: T.text, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', outline: 'none' }}
             />
           </div>
 
@@ -1235,7 +1236,7 @@ export function Alerts({ toast, onCountChange }) {
               onClick={() => setSortDir(d => d === 'asc' ? 'desc' : 'asc')}
               title={sortDir === 'asc' ? 'Ascending — click to switch' : 'Descending — click to switch'}
               style={{
-                background: T.surface, color: T.fg, border: `1px solid ${T.border}`,
+                background: T.surface, color: T.text, border: `1px solid ${T.border}`,
                 borderRadius: 6, padding: '6px 10px', cursor: 'pointer',
                 fontFamily: T.mono, fontSize: 13, lineHeight: 1,
               }}
