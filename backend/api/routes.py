@@ -1342,36 +1342,43 @@ async def action_alert(
         raise HTTPException(404, "Alert not found")
 
     previous_status = alert.status
-
-    alert.status = body.status
-    alert.reviewed_at = datetime.utcnow()
-    alert.reviewed_by = current_user.username
-
-    if body.notes:
-        alert.notes = _append_note(alert.notes, body.notes)
-
-    if body.status == "rejected":
-        alert.declined_at = datetime.utcnow()
-        alert.restored_at = None
-
-    elif body.status == "pending" and previous_status == "rejected":
-        alert.restored_at = datetime.utcnow()
-        alert.declined_at = None
-
-    await db.commit()
-
     task_id = None
 
     if body.status == "approved":
+        # Guardrails checked BEFORE any DB write — a failed approve leaves the alert unchanged.
         score = _safe_score(alert.match_score)
         if score < 0.95:
             raise HTTPException(400, f"Cannot approve: match score is {score * 100:.0f}%. Reports require >= 95% match confidence.")
         verdict = (alert.ai_verdict or "").upper()
         if "APPROVE" not in verdict and "MATCH" not in verdict:
             raise HTTPException(400, "Cannot approve: AI verification has not passed. Click 'AI Verify' first and ensure the verdict is MATCHED.")
+
+        # All guards passed — now write and queue.
+        alert.status = "approved"
+        alert.reviewed_at = datetime.utcnow()
+        alert.reviewed_by = current_user.username
+        if body.notes:
+            alert.notes = _append_note(alert.notes, body.notes)
+        await db.commit()
+
         task = generate_report_task.delay(alert_id)
         task_id = task.id
         logger.info("[API] Report queued alert=%s task=%s score=%.2f verdict=%s", alert_id, task_id, score, verdict)
+
+    else:
+        # rejected / pending (restore) — no guardrails, commit immediately.
+        alert.status = body.status
+        alert.reviewed_at = datetime.utcnow()
+        alert.reviewed_by = current_user.username
+        if body.notes:
+            alert.notes = _append_note(alert.notes, body.notes)
+        if body.status == "rejected":
+            alert.declined_at = datetime.utcnow()
+            alert.restored_at = None
+        elif body.status == "pending" and previous_status == "rejected":
+            alert.restored_at = datetime.utcnow()
+            alert.declined_at = None
+        await db.commit()
 
     msg_map = {
         "approved": "Report generation started — check Reports in a few seconds",
