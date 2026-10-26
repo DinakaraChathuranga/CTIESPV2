@@ -498,15 +498,24 @@ export function Clients({ toast, isAdmin }) {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 function CVERematchModal({ cve, clients, onClose, toast }) {
-  const [mode, setMode] = useState('direct');          // 'direct' | 'engine'
-  const [clientId, setClientId] = useState('');
+  const [mode, setMode] = useState('direct');
+  const [selectedClientIds, setSelectedClientIds] = useState([]);
   const [selectedAssets, setSelectedAssets] = useState([]);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState(null);
   const [logs, setLogs] = useState(null);
   const [loadingLogs, setLoadingLogs] = useState(true);
 
-  const selectedClient = useMemo(() => clients.find(c => c.id === clientId), [clients, clientId]);
+  // single-client asset panel only appears when exactly one client is ticked
+  const singleSelected = useMemo(
+    () => selectedClientIds.length === 1 ? (clients || []).find(c => c.id === selectedClientIds[0]) : null,
+    [clients, selectedClientIds],
+  );
+
+  const toggleClient = id => {
+    setSelectedClientIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
+    setSelectedAssets([]);
+  };
 
   useEffect(() => {
     cvesAPI.rematchLogs(cve.id)
@@ -522,21 +531,23 @@ function CVERematchModal({ cve, clients, onClose, toast }) {
   };
 
   const run = async () => {
-    if (mode === 'direct' && !clientId) return toast('Select a client first', 'error');
+    if (mode === 'direct' && selectedClientIds.length === 0) return toast('Select at least one client', 'error');
     setRunning(true);
     setResult(null);
     try {
       const payload = mode === 'direct'
-        ? { client_id: clientId, asset_names: selectedAssets.length ? selectedAssets : null }
+        ? { client_ids: selectedClientIds, asset_names: selectedAssets.length ? selectedAssets : null }
         : { client_id: null, asset_names: null };
       const r = await cvesAPI.rematch(cve.id, payload);
       setResult(r);
-      const msg = r.alerts_created > 0
-        ? `${r.alerts_created} alert(s) created for: ${(r.matched_clients || []).join(', ')}`
-        : r.alerts_skipped > 0
-          ? `Alert already exists — no new alerts created`
-          : `No matching clients found`;
-      toast(msg, r.alerts_created > 0 ? 'success' : 'warn');
+      const created = r.alerts_created ?? 0;
+      const skipped = r.alerts_skipped ?? 0;
+      const msg = created > 0
+        ? `${created} alert(s) created`
+        : skipped > 0
+          ? `${skipped} alert(s) already existed — nothing new created`
+          : `No alerts created`;
+      toast(msg, created > 0 ? 'success' : 'warn');
     } catch (e) {
       toast(e.message, 'error');
     } finally {
@@ -546,7 +557,7 @@ function CVERematchModal({ cve, clients, onClose, toast }) {
 
   const modeTab = (val, label) => (
     <button
-      onClick={() => { setMode(val); setClientId(''); setSelectedAssets([]); setResult(null); }}
+      onClick={() => { setMode(val); setSelectedClientIds([]); setSelectedAssets([]); setResult(null); }}
       style={{
         padding: '6px 16px', fontFamily: T.head, fontSize: 12, fontWeight: 600, cursor: 'pointer',
         border: 'none', borderBottom: mode === val ? `2px solid ${T.blue}` : '2px solid transparent',
@@ -578,19 +589,42 @@ function CVERematchModal({ cve, clients, onClose, toast }) {
 
       {mode === 'direct' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {/* Client multi-select */}
           <div>
-            <Lbl>Customer / Tenant *</Lbl>
-            <Sel value={clientId} onChange={e => { setClientId(e.target.value); setSelectedAssets([]); }}>
-              <option value="">Select a client…</option>
-              {(clients || []).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-            </Sel>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+              <Lbl>Customers / Tenants * {selectedClientIds.length > 0 && `(${selectedClientIds.length} selected)`}</Lbl>
+              <div style={{ display: 'flex', gap: 10 }}>
+                <button onClick={() => { setSelectedClientIds((clients || []).map(c => c.id)); setSelectedAssets([]); }}
+                  style={{ background: 'none', border: 'none', color: T.blue, fontFamily: T.head, fontSize: 11, cursor: 'pointer', padding: 0 }}>
+                  Select All
+                </button>
+                <button onClick={() => { setSelectedClientIds([]); setSelectedAssets([]); }}
+                  style={{ background: 'none', border: 'none', color: T.muted, fontFamily: T.head, fontSize: 11, cursor: 'pointer', padding: 0 }}>
+                  Clear
+                </button>
+              </div>
+            </div>
+            <div style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 8, padding: '8px 12px', maxHeight: 200, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {(clients || []).map(c => (
+                <label key={c.id} style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '2px 0' }}>
+                  <input
+                    type="checkbox"
+                    checked={selectedClientIds.includes(c.id)}
+                    onChange={() => toggleClient(c.id)}
+                    style={{ width: 14, height: 14, flexShrink: 0 }}
+                  />
+                  <span style={{ fontFamily: T.head, fontSize: 12, color: T.text }}>{c.name}</span>
+                </label>
+              ))}
+            </div>
           </div>
 
-          {selectedClient && (selectedClient.assets || []).length > 0 && (
+          {/* Asset panel — only when exactly one client is ticked */}
+          {singleSelected && (singleSelected.assets || []).filter(a => !a.excluded).length > 0 && (
             <div>
-              <Lbl>Assets (optional — leave all unchecked to match without a specific asset)</Lbl>
-              <div style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 8, padding: '10px 12px', maxHeight: 180, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {(selectedClient.assets || []).filter(a => !a.excluded).map(a => (
+              <Lbl>Assets for {singleSelected.name} (optional — leave all unchecked to match without a specific asset)</Lbl>
+              <div style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 8, padding: '10px 12px', maxHeight: 150, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {(singleSelected.assets || []).filter(a => !a.excluded).map(a => (
                   <label key={a.id} style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
                     <input
                       type="checkbox"
@@ -610,7 +644,12 @@ function CVERematchModal({ cve, clients, onClose, toast }) {
               )}
             </div>
           )}
-          {selectedClient && (selectedClient.assets || []).filter(a => !a.excluded).length === 0 && (
+          {selectedClientIds.length > 1 && (
+            <div style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>
+              Asset selection is available when a single client is selected.
+            </div>
+          )}
+          {singleSelected && (singleSelected.assets || []).filter(a => !a.excluded).length === 0 && (
             <div style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>This client has no active assets.</div>
           )}
         </div>
@@ -631,14 +670,29 @@ function CVERematchModal({ cve, clients, onClose, toast }) {
           border: `1px solid ${result.alerts_created > 0 ? T.green + '44' : T.border}`,
           borderRadius: 8, padding: '12px 16px',
         }}>
-          <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 6 }}>Result</div>
-          <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }}>
+          <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 8 }}>Result</div>
+          <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap', marginBottom: (result.per_client_results || []).length > 0 ? 10 : 0 }}>
             <KV label="Alerts Created" value={<span style={{ color: result.alerts_created > 0 ? T.green : T.muted, fontWeight: 700 }}>{result.alerts_created}</span>} />
             <KV label="Skipped" value={result.alerts_skipped} />
             <KV label="Mode" value={<Tag>{result.match_mode}</Tag>} />
           </div>
-          {(result.matched_clients || []).length > 0 && (
-            <div style={{ marginTop: 8, display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+          {/* Per-client result rows */}
+          {(result.per_client_results || []).length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {result.per_client_results.map(r => (
+                <div key={r.client_id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontFamily: T.head, fontSize: 12 }}>
+                  <span style={{ color: r.result === 'created' ? T.green : r.result === 'skipped' ? T.muted : T.red, fontWeight: 700, width: 12, textAlign: 'center' }}>
+                    {r.result === 'created' ? '✓' : r.result === 'skipped' ? '—' : '✗'}
+                  </span>
+                  <span style={{ color: T.text, minWidth: 120 }}>{r.client_name || r.client_id}</span>
+                  {r.reason && <span style={{ color: T.muted, fontSize: 11 }}>({r.reason})</span>}
+                </div>
+              ))}
+            </div>
+          )}
+          {/* Fallback for full-engine mode (no per_client_results) */}
+          {(result.per_client_results || []).length === 0 && (result.matched_clients || []).length > 0 && (
+            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
               {result.matched_clients.map(n => <Tag key={n} color={T.green}>{n}</Tag>)}
             </div>
           )}

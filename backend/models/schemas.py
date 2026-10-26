@@ -333,7 +333,8 @@ class NotificationRecipientOut(NotificationRecipientBase):
 # ─── CVE Rematch ──────────────────────────────────────────────────────────────
 
 class CVERematchRequest(BaseModel):
-    client_id: Optional[str] = None
+    client_id:  Optional[str]       = None   # kept for backward-compat (single-client callers)
+    client_ids: Optional[List[str]] = None   # multi-client list; takes priority when present
     asset_names: Optional[List[str]] = None
 
 

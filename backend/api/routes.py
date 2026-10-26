@@ -564,51 +564,93 @@ async def rematch_cve(
     alerts_created = 0
     alerts_skipped = 0
     match_summaries: list = []
+    per_client_results: list = []
     client_name = None
     match_mode = "full_engine"
 
-    if body.client_id:
+    if body.client_ids or body.client_id:
         match_mode = "direct"
-        client = await db.get(M.Client, body.client_id)
-        if not client:
-            raise HTTPException(404, "Client not found")
-        client_name = client.name
+        # multi-list takes priority; single client_id becomes a list-of-one (backward-compat)
+        ids_to_process = body.client_ids or ([body.client_id] if body.client_id else [])
+        per_client_results: list = []
+        asset_list = [a.strip() for a in (body.asset_names or []) if a.strip()]
 
-        existing = await db.execute(
-            select(M.Alert).where(
-                M.Alert.cve_id == cve.id,
-                M.Alert.client_id == client.id,
-            )
-        )
-        if existing.scalar_one_or_none():
-            alerts_skipped = 1
-        else:
-            asset_list = [a.strip() for a in (body.asset_names or []) if a.strip()]
-            alert = M.Alert(
-                cve_id=cve.id,
-                client_id=client.id,
-                match_method="manual",
-                match_score=1.0,
-                matched_assets=asset_list,
-                matched_cpes=[],
-            )
-            for field, value in {
-                "raw_match_score": 1.0,
-                "boosted_match_score": 1.0,
-                "match_decision": "manual_confirmed",
-                "match_reason": "Manually triggered rematch by analyst.",
-            }.items():
-                if hasattr(alert, field):
-                    setattr(alert, field, value)
+        for cid in ids_to_process:
+            try:
+                client = await db.get(M.Client, cid)
+                if not client:
+                    per_client_results.append({
+                        "client_id": cid, "client_name": None,
+                        "result": "failed", "reason": "Client not found",
+                    })
+                    alerts_skipped += 1
+                    continue
 
-            db.add(alert)
+                existing = await db.execute(
+                    select(M.Alert).where(
+                        M.Alert.cve_id == cve.id,
+                        M.Alert.client_id == client.id,
+                    )
+                )
+                if existing.scalar_one_or_none():
+                    per_client_results.append({
+                        "client_id": cid, "client_name": client.name,
+                        "result": "skipped", "reason": "Alert already exists",
+                    })
+                    alerts_skipped += 1
+                    continue
+
+                alert = M.Alert(
+                    cve_id=cve.id,
+                    client_id=client.id,
+                    match_method="manual",
+                    match_score=1.0,
+                    matched_assets=asset_list,
+                    matched_cpes=[],
+                )
+                for field, value in {
+                    "raw_match_score": 1.0,
+                    "boosted_match_score": 1.0,
+                    "match_decision": "manual_confirmed",
+                    "match_reason": "Manually triggered rematch by analyst.",
+                }.items():
+                    if hasattr(alert, field):
+                        setattr(alert, field, value)
+
+                db.add(alert)
+                # flush per-row inside a savepoint so one IntegrityError doesn't abort the batch
+                try:
+                    async with db.begin_nested():
+                        await db.flush()
+                    alerts_created += 1
+                    match_summaries.append({"client_name": client.name, "assets": asset_list})
+                    per_client_results.append({
+                        "client_id": cid, "client_name": client.name,
+                        "result": "created", "reason": None,
+                    })
+                except Exception as flush_err:
+                    per_client_results.append({
+                        "client_id": cid, "client_name": client.name,
+                        "result": "failed", "reason": str(flush_err),
+                    })
+                    alerts_skipped += 1
+
+            except Exception as exc:
+                per_client_results.append({
+                    "client_id": cid, "client_name": cid,
+                    "result": "failed", "reason": str(exc),
+                })
+                alerts_skipped += 1
+
+        if alerts_created:
             await db.commit()
-            alerts_created = 1
-            match_summaries = [{"client_name": client.name, "assets": asset_list}]
+
+        # For single-client callers: preserve the original client_name on the log
+        client_name = per_client_results[0]["client_name"] if len(ids_to_process) == 1 else None
 
         logger.info(
-            "[CVE Rematch] direct: cve=%s client=%s created=%d skipped=%d by %s",
-            cve.cve_ids, client.name, alerts_created, alerts_skipped, current_user.username,
+            "[CVE Rematch] direct: cve=%s clients=%d created=%d skipped=%d by %s",
+            cve.cve_ids, len(ids_to_process), alerts_created, alerts_skipped, current_user.username,
         )
     else:
         from services.matching.alert_factory import create_alerts_for_cve
@@ -620,20 +662,23 @@ async def rematch_cve(
             cve.cve_ids, alerts_created, current_user.username,
         )
 
+    matched_client_names = [
+        item.get("client_name", str(item)) if isinstance(item, dict) else str(item)
+        for item in match_summaries
+    ]
+
     log = M.CVERematchLog(
         cve_id=cve.id,
         triggered_by=current_user.username,
-        client_id=body.client_id,
+        client_id=body.client_id if not body.client_ids else None,
         client_name=client_name,
         asset_names=body.asset_names,
         match_mode=match_mode,
         alerts_created=alerts_created,
         alerts_skipped=alerts_skipped,
         result_summary={
-            "matched_clients": [
-                item.get("client_name", str(item)) if isinstance(item, dict) else str(item)
-                for item in match_summaries
-            ]
+            "matched_clients": matched_client_names,
+            "per_client_results": per_client_results if match_mode == "direct" else [],
         },
     )
     db.add(log)
@@ -645,10 +690,8 @@ async def rematch_cve(
         "match_mode": match_mode,
         "alerts_created": alerts_created,
         "alerts_skipped": alerts_skipped,
-        "matched_clients": [
-            item.get("client_name", str(item)) if isinstance(item, dict) else str(item)
-            for item in match_summaries
-        ],
+        "matched_clients": matched_client_names,
+        "per_client_results": per_client_results if match_mode == "direct" else [],
     }
 
 
