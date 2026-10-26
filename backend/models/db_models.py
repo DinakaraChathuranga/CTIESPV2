@@ -255,3 +255,21 @@ class PatchTuesdaySend(Base):
     triggered_by:    Mapped[str]           = mapped_column(String(255), nullable=False)
     is_test:         Mapped[bool]          = mapped_column(Boolean, nullable=False, default=False)
 
+
+# ─── CVE Rematch Audit Log ────────────────────────────────────────────────────
+
+class CVERematchLog(Base):
+    __tablename__ = "cve_rematch_logs"
+
+    id:             Mapped[str]           = mapped_column(String(36), primary_key=True, default=new_uuid)
+    cve_id:         Mapped[str]           = mapped_column(String(36), ForeignKey("cves.id", ondelete="CASCADE"), index=True)
+    triggered_by:   Mapped[str]           = mapped_column(String(255), nullable=False)
+    triggered_at:   Mapped[datetime]      = mapped_column(DateTime, default=now, index=True)
+    client_id:      Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("clients.id", ondelete="SET NULL"), nullable=True)
+    client_name:    Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    asset_names:    Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    match_mode:     Mapped[str]           = mapped_column(String(20), nullable=False, default="direct")
+    alerts_created: Mapped[int]           = mapped_column(Integer, default=0)
+    alerts_skipped: Mapped[int]           = mapped_column(Integer, default=0)
+    result_summary: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+

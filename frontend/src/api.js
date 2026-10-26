@@ -68,12 +68,14 @@ export const clientsAPI = {
 
 // ── CVEs API ──────────────────────────────────────────────────────────────────
 export const cvesAPI = {
-  list:   (params) => http.get('/cves', { params }),
-  count:  (params) => http.get('/cves/count', { params }),
-  get:    (id)     => http.get(`/cves/${id}`),
-  create: (data)   => http.post('/cves', data),
-  delete: (id)     => http.delete(`/cves/${id}`),
-  poll:   (source) => http.post(`/cves/poll/${source || 'all'}`),
+  list:        (params) => http.get('/cves', { params }),
+  count:       (params) => http.get('/cves/count', { params }),
+  get:         (id)     => http.get(`/cves/${id}`),
+  create:      (data)   => http.post('/cves', data),
+  delete:      (id)     => http.delete(`/cves/${id}`),
+  poll:        (source) => http.post(`/cves/poll/${source || 'all'}`),
+  rematch:     (id, data) => http.post(`/cves/${id}/rematch`, data),
+  rematchLogs: (id)     => http.get(`/cves/${id}/rematch-logs`),
 };
 
 // ── Alerts API ────────────────────────────────────────────────────────────────

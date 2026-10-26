@@ -283,6 +283,7 @@ def generate_report_task(self, alert_id: str):
                 if report_to_send.client and (report_to_send.client.email or "").strip():
                     _send_report_email(report_to_send)
                     report_to_send.status = "sent"
+                    report_to_send.sent_at = datetime.utcnow()
                     await db.commit()
                     logger.info(f"[Report] Auto-sent: {alert_number} -> {report_to_send.client.email}")
                 else:

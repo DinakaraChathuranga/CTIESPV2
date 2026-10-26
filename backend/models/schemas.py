@@ -329,3 +329,27 @@ class NotificationRecipientOut(NotificationRecipientBase):
     class Config:
         from_attributes = True
 
+
+# ─── CVE Rematch ──────────────────────────────────────────────────────────────
+
+class CVERematchRequest(BaseModel):
+    client_id: Optional[str] = None
+    asset_names: Optional[List[str]] = None
+
+
+class CVERematchLogOut(BaseModel):
+    id: str
+    cve_id: str
+    triggered_by: str
+    triggered_at: datetime
+    client_id: Optional[str] = None
+    client_name: Optional[str] = None
+    asset_names: Optional[List[str]] = None
+    match_mode: str
+    alerts_created: int
+    alerts_skipped: int
+    result_summary: Optional[Any] = None
+
+    class Config:
+        from_attributes = True
+

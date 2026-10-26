@@ -1,9 +1,11 @@
 # api/routes.py
 import asyncio
+import copy
 import csv
 import io
 import logging
 import os
+import secrets
 import smtplib
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
@@ -533,6 +535,140 @@ async def ingest_cve_manual(
         "alerts_created": alerts_created,
         "matched_clients": [item["client_name"] for item in match_summaries],
     }
+
+
+@cves_router.post("/{cve_id}/rematch", response_model=dict)
+async def rematch_cve(
+    cve_id: str,
+    body: S.CVERematchRequest,
+    current_user: M.User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Manually trigger CVE-to-asset matching for a CVE that already exists in the database.
+
+    Direct mode (client_id provided):
+    - Creates an alert for the specified client and optional asset list.
+    - Skips silently if an alert already exists for that client.
+
+    Full engine mode (no client_id):
+    - Runs the semantic/CPE matching engine against all client assets.
+    - Skips clients that already have an alert for this CVE.
+
+    An audit record is written to cve_rematch_logs regardless of outcome.
+    """
+    cve = await db.get(M.CVE, cve_id)
+    if not cve:
+        raise HTTPException(404, "CVE not found")
+
+    alerts_created = 0
+    alerts_skipped = 0
+    match_summaries: list = []
+    client_name = None
+    match_mode = "full_engine"
+
+    if body.client_id:
+        match_mode = "direct"
+        client = await db.get(M.Client, body.client_id)
+        if not client:
+            raise HTTPException(404, "Client not found")
+        client_name = client.name
+
+        existing = await db.execute(
+            select(M.Alert).where(
+                M.Alert.cve_id == cve.id,
+                M.Alert.client_id == client.id,
+            )
+        )
+        if existing.scalar_one_or_none():
+            alerts_skipped = 1
+        else:
+            asset_list = [a.strip() for a in (body.asset_names or []) if a.strip()]
+            alert = M.Alert(
+                cve_id=cve.id,
+                client_id=client.id,
+                match_method="manual",
+                match_score=1.0,
+                matched_assets=asset_list,
+                matched_cpes=[],
+            )
+            for field, value in {
+                "raw_match_score": 1.0,
+                "boosted_match_score": 1.0,
+                "match_decision": "manual_confirmed",
+                "match_reason": "Manually triggered rematch by analyst.",
+            }.items():
+                if hasattr(alert, field):
+                    setattr(alert, field, value)
+
+            db.add(alert)
+            await db.commit()
+            alerts_created = 1
+            match_summaries = [{"client_name": client.name, "assets": asset_list}]
+
+        logger.info(
+            "[CVE Rematch] direct: cve=%s client=%s created=%d skipped=%d by %s",
+            cve.cve_ids, client.name, alerts_created, alerts_skipped, current_user.username,
+        )
+    else:
+        from services.matching.alert_factory import create_alerts_for_cve
+
+        alerts_created, match_summaries = await create_alerts_for_cve(cve, db)
+
+        logger.info(
+            "[CVE Rematch] full-engine: cve=%s created=%d by %s",
+            cve.cve_ids, alerts_created, current_user.username,
+        )
+
+    log = M.CVERematchLog(
+        cve_id=cve.id,
+        triggered_by=current_user.username,
+        client_id=body.client_id,
+        client_name=client_name,
+        asset_names=body.asset_names,
+        match_mode=match_mode,
+        alerts_created=alerts_created,
+        alerts_skipped=alerts_skipped,
+        result_summary={
+            "matched_clients": [
+                item.get("client_name", str(item)) if isinstance(item, dict) else str(item)
+                for item in match_summaries
+            ]
+        },
+    )
+    db.add(log)
+    await db.commit()
+
+    return {
+        "cve_id": cve.id,
+        "cve_ids": cve.cve_ids,
+        "match_mode": match_mode,
+        "alerts_created": alerts_created,
+        "alerts_skipped": alerts_skipped,
+        "matched_clients": [
+            item.get("client_name", str(item)) if isinstance(item, dict) else str(item)
+            for item in match_summaries
+        ],
+    }
+
+
+@cves_router.get("/{cve_id}/rematch-logs", response_model=List[S.CVERematchLogOut])
+async def get_rematch_logs(
+    cve_id: str,
+    _: M.User = Depends(require_reader),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return the audit trail of manual rematch operations for a CVE."""
+    cve = await db.get(M.CVE, cve_id)
+    if not cve:
+        raise HTTPException(404, "CVE not found")
+
+    result = await db.execute(
+        select(M.CVERematchLog)
+        .where(M.CVERematchLog.cve_id == cve_id)
+        .order_by(desc(M.CVERematchLog.triggered_at))
+    )
+    return result.scalars().all()
 
 
 @cves_router.get("/{cve_id}", response_model=S.CVEOut)
@@ -1536,6 +1672,274 @@ async def regenerate_report(
         "report_id": report_id,
         "alert_id": report.alert_id,
         "task_id": task.id,
+    }
+
+
+_BROADCAST_TEST_EMAIL = "dinakaran@mitesp.com"
+
+# Remediation string for the PHP advisory broadcast.
+# The template splits on re.split(r'\.\s+', ...) to produce a numbered list,
+# so each of the 4 phases ends with '. ' (period + space) as its boundary,
+# and ALL internal sub-points use semicolons — never '. ' — so no mid-phase
+# splits occur.  Version numbers (8.5.12 etc.) have '.' followed by a digit,
+# never a space, so they are safe.  "e.g." is avoided for the same reason.
+_PHP_REMEDIATION = (
+    # Phase 1 — inventory
+    "Inventory every PHP installation — locate all instances including vendor "
+    "appliances and Windows software bundling php.exe or php-cgi.exe; hosting "
+    "control panels (cPanel, Plesk); container images in registries (Artifact "
+    "Registry, Docker Hub) using vulnerable base images; and CMS applications "
+    "(WordPress, Drupal, Joomla, Magento); flag any system on PHP 8.1 or older "
+    "as End-of-Life — those versions will not receive official patches. "
+    # Phase 2 — patching
+    "Patch the PHP runtime — upgrade to the fixed releases: PHP 8.5 to 8.5.12; "
+    "PHP 8.4 to 8.4.27; PHP 8.3 to 8.3.36; PHP 8.2 to 8.2.35; for EOL versions "
+    "(7.4, 8.0, 8.1) upgrade to PHP 8.2+ or apply LTS vendor backports "
+    "(CloudLinux, TuxCare) or the minimal source backports published by the PHP "
+    "security team for those branches; rebuild container images on managed "
+    "services (GKE, Cloud Run, ECS) with patched PHP and redeploy; after "
+    "updating, fully restart all PHP worker processes (systemctl restart php-fpm, "
+    "systemctl restart apache2) — the patched code will not load into memory "
+    "otherwise. "
+    # Phase 3 — interim config mitigations
+    "Apply interim mitigations in the effective php.ini (non-overridable at "
+    "runtime): set session.upload_progress.enabled=0 (mitigates CVE-2026-109619) "
+    "and memory_limit=-1 (mitigates CVE-2026-109618 out-of-memory corruption); "
+    "restart the PHP service for these to take effect. "
+    # Phase 4 — network / WAF containment
+    "Network and WAF containment — deploy full-transaction detection (supported "
+    "by WAFs such as Cloudflare) that inspects both the HTTP request and the "
+    "origin response; enable WAF managed rulesets: Google Cloud Armor (File "
+    "Upload and RFI categories in enforced mode); AWS WAF (block oversized "
+    "request components and HTTP request bodies); Imunify360/LiteSpeed (update "
+    "rulesets to 8.84 or 8.85); create WAF rules to block POST requests "
+    "injecting PHPSESSID anomalously as a cookie key or "
+    "PHP_SESSION_UPLOAD_PROGRESS into request body or headers; block "
+    "multipart/form-data requests on paths where file uploads are not required; "
+    "and move vulnerable EOL servers entirely off the public internet behind a "
+    "strict VPN or zero-trust access proxy until upgraded."
+)
+
+_PHP_GENERIC_THREAT = (
+    "Organisations running PHP in their environment should immediately apply "
+    "the latest PHP security patches, restrict network access to vulnerable "
+    "services, and monitor for signs of compromise."
+)
+
+
+@reports_router.post("/{report_id}/broadcast", response_model=dict)
+async def broadcast_report(
+    report_id: str,
+    client_ids: List[str] = Form(default=[]),
+    test: bool = Form(default=False),
+    preview_for: Optional[str] = Form(default=None),
+    current_user: M.User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Send an existing report's advisory through the full _build_email_html
+    template to multiple clients.  Each client receives a separate Graph
+    sendMail addressed only to their own TO + CC.  The stored report_data is
+    deep-copied and patched in-memory; the original report row is never
+    mutated.
+
+    preview_for: client_id  — render HTML for that client, return without sending.
+    test: true              — send only to dinakaran@mitesp.com (ignores client_ids).
+    test: false             — send to every client in client_ids, one message each.
+    """
+    from sqlalchemy.orm import selectinload
+
+    # ── Load source report ────────────────────────────────────────────────────
+    q = await db.execute(
+        select(M.Report)
+        .options(selectinload(M.Report.client))
+        .where(M.Report.id == report_id)
+    )
+    report = q.scalar_one_or_none()
+    if not report:
+        raise HTTPException(404, "Report not found")
+    if not report.report_data:
+        raise HTTPException(400, "Report has no stored report_data")
+
+    if not preview_for and not (
+        settings.SMTP_USER and settings.SMTP_CLIENT_ID and settings.SMTP_CLIENT_SECRET
+    ):
+        raise HTTPException(400, "Email (Graph API) is not configured on this server")
+
+    # ── Build patched data copy — original row is never touched ──────────────
+    data = copy.deepcopy(report.report_data)
+
+    # Edit 1: both CVE IDs
+    data["cve_ids"] = "CVE-2026-109618, CVE-2026-109619"
+
+    # Edit 2: generic threat summary — no client name in any recipient's email
+    data["client_note"]    = _PHP_GENERIC_THREAT
+    data["threat_summary"] = _PHP_GENERIC_THREAT
+
+    # Edit 3: detailed four-step remediation
+    data["remediation"] = _PHP_REMEDIATION
+
+    # Edit 4: fresh alert number shared across this broadcast campaign
+    new_alert_number     = f"MITESP2610-{secrets.token_hex(3).upper()}"
+    data["alert_number"] = new_alert_number
+    data["generated_at"] = datetime.utcnow().isoformat()
+
+    # Edit 5: detailed monitoring guidance as an inline HTML list
+    _monitoring_items = [
+        "Monitor PHP worker behaviour: alert on PHP worker processes "
+        "(php-fpm) unexpectedly spawning shells (bash, sh, cmd), "
+        "interpreters, or download tools (curl, wget).",
+        "Scan for webshells: look for newly created .php files in web roots, "
+        "unexpected cron jobs or scheduled tasks, and newly created local accounts.",
+        "Review network egress: monitor outbound traffic for reverse-shell "
+        "initialisation patterns (connections via /dev/tcp/, fsockopen, or mkfifo).",
+        "Leverage threat intel platforms: if you use Google Security Operations, "
+        "Wiz, or Huntress, ensure their curated detection rules for PHP2Shell "
+        "are enabled and actively monitoring.",
+    ]
+    _lis = "".join(
+        f'<li style="margin-bottom:6px;">{item}</li>'
+        for item in _monitoring_items
+    )
+    data["monitoring_guidance"] = (
+        f'<ul style="margin:0; padding-left:18px;">{_lis}</ul>'
+    )
+
+    # Edit 6: five references — template has 4 slots, so refs 4+5 share slot 4
+    data["references"] = [
+        "https://www.securityweek.com/php2shell-mass-exploitation-looms-for-leaked-critical-php-flaws/",
+        "https://www.sophos.com/en-us/blog/proof-of-concept-exploit-released-for-php-vulnerabilities-109618-109619",
+        "https://www.tenable.com/blog/php2shell-cve-2026-109618-cve-2026-109619-frequently-asked-questions-about-critical-php-remote",
+        # refs 4 and 5 packed into the final template slot with a line break
+        "https://cloud.google.com/blog/products/identity-security/responding-to-core-php-vulnerabilities-cve-2026-109618-cve-2026-109619"
+        "<br>"
+        "https://blog.cloudflare.com/php-vulnerabilities-waf-protection/",
+    ]
+
+    # Neutralise any residual source-client name in the data copy
+    data["client_name"] = "All Clients"
+
+    # Safety: strip any "[CONFIRM..." placeholder markers from every string field
+    import re as _re
+    _confirm_pat = _re.compile(r"\[CONFIRM[^\]]*\]", _re.IGNORECASE)
+
+    def _strip_confirm(obj):
+        if isinstance(obj, str):
+            return _confirm_pat.sub("", obj).strip()
+        if isinstance(obj, list):
+            return [_strip_confirm(i) for i in obj]
+        if isinstance(obj, dict):
+            return {k: _strip_confirm(v) for k, v in obj.items()}
+        return obj
+
+    data = _strip_confirm(data)
+
+    subject = (
+        f"[CTI Advisory] {data.get('title', new_alert_number)} "
+        f"— {data.get('severity', 'CRITICAL')}"
+    )
+
+    # ── Preview mode — render for one client, return HTML, send nothing ───────
+    if preview_for:
+        q2     = await db.execute(select(M.Client).where(M.Client.id == preview_for))
+        pclient = q2.scalar_one_or_none()
+        if not pclient:
+            raise HTTPException(404, f"Preview client {preview_for!r} not found")
+        html = _build_email_html(data, new_alert_number, pclient.name)
+        return {
+            "preview":      True,
+            "alert_number": new_alert_number,
+            "client_name":  pclient.name,
+            "jmsl_in_html": "JMSL" in html,
+            "cve_ids_in_html": "CVE-2026-109619" in html,
+            "html":         html,
+        }
+
+    # ── Determine send targets ────────────────────────────────────────────────
+    if test:
+        targets = [{
+            "client_id":   None,
+            "client_name": f"Test ({_BROADCAST_TEST_EMAIL})",
+            "to":          [_BROADCAST_TEST_EMAIL],
+            "cc":          [],
+        }]
+    else:
+        if not client_ids:
+            raise HTTPException(400, "Select at least one client")
+        result = await db.execute(
+            select(M.Client).where(M.Client.id.in_(client_ids))
+        )
+        clients = list(result.scalars().all())
+        if not clients:
+            raise HTTPException(404, "No matching clients found for the given IDs")
+        targets = []
+        for c in clients:
+            to_addrs = [a.strip() for a in c.email.split(",") if a.strip()]
+            cc_addrs = [a.strip() for a in (c.email_cc or "").split(",") if a.strip()]
+            targets.append({
+                "client_id":   c.id,
+                "client_name": c.name,
+                "to":          to_addrs,
+                "cc":          cc_addrs,
+            })
+
+    # ── Send per client — one Graph sendMail each, failure-isolated ───────────
+    loop    = asyncio.get_event_loop()
+    results = []
+
+    for target in targets:
+        client_html = _build_email_html(data, new_alert_number, target["client_name"])
+        try:
+            await loop.run_in_executor(
+                None,
+                _send_patch_tuesday_single,
+                target["to"],
+                target["cc"],
+                subject,
+                client_html,
+                None,
+                None,
+            )
+            success      = True
+            error_detail = None
+            logger.info(
+                "[Broadcast] Sent %s → %s (%s) by %s",
+                new_alert_number, target["client_name"],
+                ", ".join(target["to"]), current_user.username,
+            )
+        except Exception as exc:
+            success      = False
+            error_detail = str(exc)
+            logger.error("[Broadcast] Failed → %s: %s", target["client_name"], exc)
+
+        log_entry = M.PatchTuesdaySend(
+            subject         = subject,
+            client_id       = target["client_id"],
+            client_name     = target["client_name"],
+            recipient_email = ", ".join(target["to"]),
+            success         = success,
+            error_detail    = error_detail,
+            triggered_by    = current_user.username,
+            is_test         = test,
+        )
+        db.add(log_entry)
+        await db.commit()
+
+        results.append({
+            "client_id":   target["client_id"],
+            "client_name": target["client_name"],
+            "email":       ", ".join(target["to"]),
+            "success":     success,
+            "error":       error_detail,
+        })
+
+    return {
+        "ok":           all(r["success"] for r in results),
+        "test":         test,
+        "alert_number": new_alert_number,
+        "sent":         sum(1 for r in results if r["success"]),
+        "failed":       sum(1 for r in results if not r["success"]),
+        "results":      results,
     }
 
 

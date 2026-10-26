@@ -494,6 +494,210 @@ export function Clients({ toast, isAdmin }) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// CVE REMATCH MODAL
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function CVERematchModal({ cve, clients, onClose, toast }) {
+  const [mode, setMode] = useState('direct');          // 'direct' | 'engine'
+  const [clientId, setClientId] = useState('');
+  const [selectedAssets, setSelectedAssets] = useState([]);
+  const [running, setRunning] = useState(false);
+  const [result, setResult] = useState(null);
+  const [logs, setLogs] = useState(null);
+  const [loadingLogs, setLoadingLogs] = useState(true);
+
+  const selectedClient = useMemo(() => clients.find(c => c.id === clientId), [clients, clientId]);
+
+  useEffect(() => {
+    cvesAPI.rematchLogs(cve.id)
+      .then(setLogs)
+      .catch(() => setLogs([]))
+      .finally(() => setLoadingLogs(false));
+  }, [cve.id, result]);
+
+  const toggleAsset = name => {
+    setSelectedAssets(prev =>
+      prev.includes(name) ? prev.filter(a => a !== name) : [...prev, name]
+    );
+  };
+
+  const run = async () => {
+    if (mode === 'direct' && !clientId) return toast('Select a client first', 'error');
+    setRunning(true);
+    setResult(null);
+    try {
+      const payload = mode === 'direct'
+        ? { client_id: clientId, asset_names: selectedAssets.length ? selectedAssets : null }
+        : { client_id: null, asset_names: null };
+      const r = await cvesAPI.rematch(cve.id, payload);
+      setResult(r);
+      const msg = r.alerts_created > 0
+        ? `${r.alerts_created} alert(s) created for: ${(r.matched_clients || []).join(', ')}`
+        : r.alerts_skipped > 0
+          ? `Alert already exists — no new alerts created`
+          : `No matching clients found`;
+      toast(msg, r.alerts_created > 0 ? 'success' : 'warn');
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const modeTab = (val, label) => (
+    <button
+      onClick={() => { setMode(val); setClientId(''); setSelectedAssets([]); setResult(null); }}
+      style={{
+        padding: '6px 16px', fontFamily: T.head, fontSize: 12, fontWeight: 600, cursor: 'pointer',
+        border: 'none', borderBottom: mode === val ? `2px solid ${T.blue}` : '2px solid transparent',
+        background: 'transparent', color: mode === val ? T.blue : T.muted,
+      }}
+    >{label}</button>
+  );
+
+  return (
+    <Modal onClose={onClose} width={720}>
+      {/* Header */}
+      <div style={{ marginBottom: 18 }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>
+          <span style={{ fontFamily: T.mono, fontSize: 13, color: T.red, fontWeight: 700 }}>{cve.cve_ids}</span>
+          <Badge sev={cve.severity} />
+          {cve.is_kev && <Tag color={T.red}>KEV</Tag>}
+        </div>
+        <div style={{ fontFamily: T.head, fontSize: 14, fontWeight: 700, color: T.text, marginBottom: 4 }}>{cve.title}</div>
+        <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted }}>
+          Manually trigger CVE-to-asset matching and generate alerts for this existing CVE.
+        </div>
+      </div>
+
+      {/* Mode tabs */}
+      <div style={{ borderBottom: `1px solid ${T.border}`, marginBottom: 18, display: 'flex', gap: 0 }}>
+        {modeTab('direct', 'Direct Client Alert')}
+        {modeTab('engine', 'Full Matching Engine')}
+      </div>
+
+      {mode === 'direct' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div>
+            <Lbl>Customer / Tenant *</Lbl>
+            <Sel value={clientId} onChange={e => { setClientId(e.target.value); setSelectedAssets([]); }}>
+              <option value="">Select a client…</option>
+              {(clients || []).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </Sel>
+          </div>
+
+          {selectedClient && (selectedClient.assets || []).length > 0 && (
+            <div>
+              <Lbl>Assets (optional — leave all unchecked to match without a specific asset)</Lbl>
+              <div style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 8, padding: '10px 12px', maxHeight: 180, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {(selectedClient.assets || []).filter(a => !a.excluded).map(a => (
+                  <label key={a.id} style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={selectedAssets.includes(a.asset_name)}
+                      onChange={() => toggleAsset(a.asset_name)}
+                      style={{ width: 14, height: 14 }}
+                    />
+                    <span style={{ fontFamily: T.head, fontSize: 12, color: T.text }}>{a.asset_name}</span>
+                    {a.cpe_string && <span style={{ fontFamily: T.mono, fontSize: 9, color: T.muted }}>{a.cpe_string}</span>}
+                  </label>
+                ))}
+              </div>
+              {selectedAssets.length > 0 && (
+                <div style={{ fontFamily: T.mono, fontSize: 10, color: T.blue, marginTop: 4 }}>
+                  {selectedAssets.length} asset(s) selected
+                </div>
+              )}
+            </div>
+          )}
+          {selectedClient && (selectedClient.assets || []).filter(a => !a.excluded).length === 0 && (
+            <div style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>This client has no active assets.</div>
+          )}
+        </div>
+      )}
+
+      {mode === 'engine' && (
+        <div style={{ background: T.surface, borderRadius: 8, padding: '14px 16px', fontFamily: T.head, fontSize: 13, color: T.subtle, lineHeight: 1.7 }}>
+          The full matching engine will run this CVE against <strong style={{ color: T.text }}>all clients and their assets</strong>.
+          Clients that already have an alert for this CVE will be skipped automatically.
+          This is equivalent to what happens automatically when a CVE is first ingested.
+        </div>
+      )}
+
+      {/* Result */}
+      {result && (
+        <div style={{
+          marginTop: 16, background: result.alerts_created > 0 ? '#0d2010' : T.surface,
+          border: `1px solid ${result.alerts_created > 0 ? T.green + '44' : T.border}`,
+          borderRadius: 8, padding: '12px 16px',
+        }}>
+          <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 6 }}>Result</div>
+          <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }}>
+            <KV label="Alerts Created" value={<span style={{ color: result.alerts_created > 0 ? T.green : T.muted, fontWeight: 700 }}>{result.alerts_created}</span>} />
+            <KV label="Skipped" value={result.alerts_skipped} />
+            <KV label="Mode" value={<Tag>{result.match_mode}</Tag>} />
+          </div>
+          {(result.matched_clients || []).length > 0 && (
+            <div style={{ marginTop: 8, display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+              {result.matched_clients.map(n => <Tag key={n} color={T.green}>{n}</Tag>)}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Buttons */}
+      <div style={{ display: 'flex', gap: 8, marginTop: 20 }}>
+        <Btn variant="primary" onClick={run} loading={running}>
+          {mode === 'direct' ? 'Create Direct Alert' : 'Run Matching Engine'}
+        </Btn>
+        <Btn variant="ghost" onClick={onClose}>Close</Btn>
+      </div>
+
+      {/* Audit log */}
+      <div style={{ marginTop: 24, paddingTop: 16, borderTop: `1px solid ${T.border}` }}>
+        <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 10 }}>
+          Audit Trail
+        </div>
+        {loadingLogs ? (
+          <div style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>Loading…</div>
+        ) : (logs || []).length === 0 ? (
+          <div style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>No rematch operations recorded yet.</div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
+            {(logs || []).map(log => (
+              <div key={log.id} style={{ background: T.surface, borderRadius: 6, padding: '8px 12px', border: `1px solid ${T.border}` }}>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <Tag color={log.match_mode === 'direct' ? T.blue : T.teal}>{log.match_mode}</Tag>
+                  <span style={{ fontFamily: T.head, fontWeight: 600, fontSize: 12, color: T.text }}>
+                    {log.alerts_created > 0 ? `${log.alerts_created} alert(s) created` : log.alerts_skipped > 0 ? 'Already existed' : 'No matches'}
+                  </span>
+                  <span style={{ flex: 1 }} />
+                  <span style={{ fontFamily: T.mono, fontSize: 10, color: T.muted }}>
+                    {log.triggered_by} · {fmt(log.triggered_at)}
+                  </span>
+                </div>
+                {log.client_name && (
+                  <div style={{ fontFamily: T.head, fontSize: 11, color: T.subtle, marginTop: 4 }}>
+                    Client: {log.client_name}
+                    {(log.asset_names || []).length > 0 && ` · Assets: ${log.asset_names.join(', ')}`}
+                  </div>
+                )}
+                {(log.result_summary?.matched_clients || []).length > 0 && !log.client_name && (
+                  <div style={{ fontFamily: T.head, fontSize: 11, color: T.subtle, marginTop: 4 }}>
+                    Matched: {log.result_summary.matched_clients.join(', ')}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // CVE FEED
 // ═══════════════════════════════════════════════════════════════════════════════
 
@@ -510,6 +714,7 @@ export function Feed({ toast, isAdmin }) {
   const [expanded, setExpanded] = useState({});
   const [clients, setClients] = useState([]);
   const [backfilling, setBackfilling] = useState(false);
+  const [rematchCve, setRematchCve] = useState(null);
   const { confirm, Dialog } = useConfirm();
 
   useEffect(() => setPage(0), [sev, search, kev]);
@@ -587,6 +792,7 @@ export function Feed({ toast, isAdmin }) {
       </div>
 
       {Dialog}
+      {rematchCve && <CVERematchModal cve={rematchCve} clients={clients} toast={toast} onClose={() => setRematchCve(null)} />}
       {loading ? <LoadingPage message="Loading CVE feed…" /> : <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {(list || []).map(c => {
           const isExp = expanded[c.id];
@@ -599,7 +805,11 @@ export function Feed({ toast, isAdmin }) {
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>{(c.affected_products || []).slice(0, 6).map(p => <Tag key={p}>{p}</Tag>)}</div>
                 {isExp && <div style={{ marginTop: 14, paddingTop: 14, borderTop: `1px solid ${T.border}` }}>{c.description && <div style={{ fontFamily: T.head, fontSize: 12, color: T.subtle, lineHeight: 1.65, marginBottom: 10 }}>{c.description}</div>}<div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>{c.attack_vector && <KV label="Attack Vector" value={c.attack_vector} />}{c.attack_complexity && <KV label="Complexity" value={c.attack_complexity} />}{c.epss_percentile && <KV label="EPSS Percentile" value={`${(c.epss_percentile * 100).toFixed(1)}th percentile`} />}</div>{(c.refs || []).slice(0, 10).map(r => <a key={r} href={r} target="_blank" rel="noreferrer" style={{ display: 'block', fontFamily: T.mono, fontSize: 10, color: T.blue, wordBreak: 'break-all', marginBottom: 3 }}>{r}</a>)}</div>}
               </div>
-              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}><Btn sm onClick={() => setExpanded(e => ({ ...e, [c.id]: !e[c.id] }))}>{isExp ? '▲' : 'Details'}</Btn>{isAdmin && <Btn sm variant="danger" onClick={() => del(c)}>Delete</Btn>}</div>
+              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                <Btn sm onClick={() => setExpanded(e => ({ ...e, [c.id]: !e[c.id] }))}>{isExp ? '▲' : 'Details'}</Btn>
+                {isAdmin && <Btn sm variant="blue" onClick={() => setRematchCve(c)} title="Manually trigger matching and alert generation for this CVE">⟳ Trigger Match</Btn>}
+                {isAdmin && <Btn sm variant="danger" onClick={() => del(c)}>Delete</Btn>}
+              </div>
             </div>
           </Card>;
         })}
