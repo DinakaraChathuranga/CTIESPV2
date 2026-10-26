@@ -1164,7 +1164,8 @@ async def bulk_approve_alerts(
             continue
 
         score = _safe_score(alert.match_score)
-        if score < 0.95:
+        is_ai_asset_match = getattr(alert, "match_method", "") == "ai_asset_match"
+        if score < 0.95 and not is_ai_asset_match:
             skipped.append({"id": alert_id, "reason": f"Score {score * 100:.0f}% < 95%"})
             continue
 
@@ -1390,7 +1391,8 @@ async def action_alert(
     if body.status == "approved":
         # Guardrails checked BEFORE any DB write — a failed approve leaves the alert unchanged.
         score = _safe_score(alert.match_score)
-        if score < 0.95:
+        is_ai_asset_match = alert.match_method == "ai_asset_match"
+        if score < 0.95 and not is_ai_asset_match:
             raise HTTPException(400, f"Cannot approve: match score is {score * 100:.0f}%. Reports require >= 95% match confidence.")
         verdict = (alert.ai_verdict or "").upper()
         if "APPROVE" not in verdict and "MATCH" not in verdict:
@@ -1459,7 +1461,7 @@ async def ai_verify_alert(
 
     score = _safe_score(alert.match_score)
 
-    if score < 0.80 and alert.match_method != "manual":
+    if score < 0.80 and alert.match_method not in ("manual", "ai_asset_match"):
         raise HTTPException(
             400,
             f"AI verification requires match score >= 80%. Current score is {score * 100:.0f}%.",

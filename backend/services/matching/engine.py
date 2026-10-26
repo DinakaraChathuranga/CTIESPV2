@@ -694,6 +694,116 @@ async def match_cve_to_clients(
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# AI-assisted borderline matching (Feature #4 / Option A)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def collect_borderline_candidates(
+    cve: CVE,
+    db: AsyncSession,
+    lower_bound: float = 0.60,
+) -> list:
+    """
+    Return (client, asset) pairs scoring lower_bound <= sim < semantic_threshold.
+
+    These candidates pass product-exclusion rules but fall short of the automatic
+    match threshold. They are handed off to the AI verifier task.
+
+    Skips:
+    - Clients that already have any alert for this CVE (avoids unique-constraint races)
+    - Excluded assets
+    - Assets blocked by product-exclusion rules
+
+    Returns a list of dicts sorted by raw_sim DESC.
+    """
+    from models.db_models import Alert
+
+    threshold = settings.SEMANTIC_MATCH_THRESHOLD
+
+    cve_products: List[str] = cve.affected_products or []
+    if not cve_products:
+        return []
+
+    product_texts = [
+        normalize_product(p) for p in cve_products if p and p.strip()
+    ]
+    cve_embeddings = embed(product_texts) if product_texts else None
+    if cve_embeddings is None:
+        return []
+
+    result = await db.execute(select(Client).where(Client.assets.any()))
+    clients: List[Client] = result.scalars().unique().all()
+    if not clients:
+        return []
+
+    # Clients that already have an alert for this CVE (any status)
+    existing = await db.execute(
+        select(Alert.client_id).where(Alert.cve_id == cve.id)
+    )
+    alerted_client_ids = {row[0] for row in existing.all()}
+
+    candidates = []
+
+    for client in clients:
+        if client.id in alerted_client_ids:
+            continue
+
+        assets: List[ClientAsset] = client.assets or []
+        if not assets:
+            continue
+
+        asset_names = [
+            a.asset_name for a in assets if a.asset_name and not a.excluded
+        ]
+        if not asset_names:
+            continue
+
+        # Client-level vendor-family pre-filter (same gate as main matching)
+        if not _keyword_pre_filter(cve_products, asset_names):
+            continue
+
+        for asset in assets:
+            asset_name = asset.asset_name or ""
+            if not asset_name.strip() or asset.excluded:
+                continue
+
+            blocked, _ = _blocked_by_product_rule(cve, cve_products, asset_name)
+            if blocked:
+                continue
+
+            required_threshold = _required_semantic_threshold(asset_name, threshold)
+
+            asset_embedding = (
+                asset.embedding
+                if asset.embedding is not None
+                else embed_one(normalize_product(asset_name))
+            )
+
+            best_sim = 0.0
+            for cve_embedding in cve_embeddings:
+                sim = cosine_similarity(cve_embedding, asset_embedding)
+                if sim > best_sim:
+                    best_sim = sim
+
+            if lower_bound <= best_sim < required_threshold:
+                boost = _keyword_boost(cve_products, asset_name)
+                effective_score = _safe_score(best_sim + boost)
+                candidates.append({
+                    "client_id": client.id,
+                    "client_name": client.name,
+                    "asset_name": asset_name,
+                    "raw_sim": round(best_sim, 4),
+                    "effective_score": effective_score,
+                })
+
+    candidates.sort(key=lambda x: x["raw_sim"], reverse=True)
+    logger.info(
+        "[Borderline] CVE %s → %d candidates in [%.2f, %.2f)",
+        cve.cve_ids, len(candidates), lower_bound, threshold,
+    )
+    return candidates
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Asset embedding helpers
 # ═══════════════════════════════════════════════════════════════════════════════
 
