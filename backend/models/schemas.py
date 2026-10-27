@@ -212,11 +212,25 @@ class AlertOut(BaseModel):
     restored_at: Optional[datetime]
     batch_id: Optional[str] = None
     batch_label: Optional[str] = None
+    overridden_by:   Optional[str]      = None
+    overridden_at:   Optional[datetime] = None
+    override_reason: Optional[str]      = None
     cve: Optional[CVEOut] = None
     client: Optional[ClientOut] = None
 
     class Config:
         from_attributes = True
+
+
+class AlertOverrideApprove(BaseModel):
+    override_reason: str
+
+    @field_validator("override_reason")
+    @classmethod
+    def non_empty(cls, v):
+        if not v or not v.strip():
+            raise ValueError("override_reason must not be empty")
+        return v.strip()
 
 
 class AlertAction(BaseModel):

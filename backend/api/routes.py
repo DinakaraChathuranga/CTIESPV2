@@ -1439,6 +1439,79 @@ async def action_alert(
     }
 
 
+@alerts_router.post("/{alert_id}/override-approve", response_model=dict)
+async def override_approve_alert(
+    alert_id: str,
+    body: S.AlertOverrideApprove,
+    current_user: M.User = Depends(require_reader),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Approve an alert that has a non-positive AI verdict (NOT_MATCHED, UNCERTAIN, ERROR, or blank).
+
+    Bypasses the AI-verdict gate only. Still requires match_score >= 0.80 unless match_method
+    is ai_asset_match (which already has a score-gate exemption everywhere).
+    Requires a non-empty override_reason. Fully audited: overridden_by, overridden_at,
+    override_reason are written to the alert row and a note is appended.
+    """
+    alert = await db.get(M.Alert, alert_id)
+    if not alert:
+        raise HTTPException(404, "Alert not found")
+
+    if alert.status != "pending":
+        raise HTTPException(
+            400,
+            f"Cannot override: alert is '{alert.status}' — only pending alerts can be overridden.",
+        )
+
+    # Guard: override only valid when AI verdict is non-positive
+    verdict = (alert.ai_verdict or "").upper()
+    if "APPROVE" in verdict or "MATCH" in verdict:
+        raise HTTPException(
+            400,
+            "Override not needed: AI verdict is already positive. Use the normal Approve action.",
+        )
+
+    # Score gate: require >= 80% (ai_asset_match is exempt, consistent with all other approve paths)
+    score = _safe_score(alert.match_score)
+    is_ai_asset_match = alert.match_method == "ai_asset_match"
+    if score < 0.80 and not is_ai_asset_match:
+        raise HTTPException(
+            400,
+            f"Cannot override: match score is {score * 100:.0f}%. "
+            f"Overrides require >= 80% match score.",
+        )
+
+    now = datetime.utcnow()
+    alert.status         = "approved"
+    alert.reviewed_at    = now
+    alert.reviewed_by    = current_user.username
+    alert.overridden_by  = current_user.username
+    alert.overridden_at  = now
+    alert.override_reason = body.override_reason
+    alert.notes = _append_note(
+        alert.notes,
+        f"[OVERRIDE] AI verification bypassed by {current_user.username}. "
+        f"Original verdict: {alert.ai_verdict or 'none'}. "
+        f"Reason: {body.override_reason}",
+    )
+    await db.commit()
+
+    task = generate_report_task.delay(alert_id)
+    logger.warning(
+        "[OVERRIDE] alert=%s approved by=%s bypassing AI verdict='%s' score=%.2f reason=%r",
+        alert_id, current_user.username, alert.ai_verdict or "blank", score, body.override_reason,
+    )
+
+    return {
+        "alert_id":       alert_id,
+        "status":         "approved",
+        "report_task_id": task.id,
+        "overridden_by":  current_user.username,
+        "message":        "Override approved — report generation started.",
+    }
+
+
 @alerts_router.post("/{alert_id}/verify")
 async def ai_verify_alert(
     alert_id: str,

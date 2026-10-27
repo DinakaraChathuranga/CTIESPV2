@@ -57,6 +57,95 @@ function AIStatus({ alert, compact }) {
   );
 }
 
+// Returns true when the AI verdict is MATCHED or APPROVED — normal approve applies.
+// Override button is shown only when this returns false.
+function isVerdictPositive(verdict) {
+  if (!verdict) return false;
+  const v = verdict.toUpperCase();
+  return v.includes('MATCH') || v.includes('APPROVE');
+}
+
+// ── Override & Approve modal ───────────────────────────────────────────────────
+function OverrideApproveModal({ alert, onClose, toast, reload }) {
+  const [reason, setReason] = useState('');
+  const [working, setWorking] = useState(false);
+  const cve = alert.cve || {};
+
+  const submit = async () => {
+    if (!reason.trim()) { toast('A reason is required to override', 'error'); return; }
+    setWorking(true);
+    try {
+      await alertsAPI.overrideApprove(alert.id, reason.trim());
+      toast('Override approved — report queued', 'success');
+      reload();
+      onClose();
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  return (
+    <Modal onClose={onClose} width={540}>
+      {/* Warning header */}
+      <div style={{ background: '#451a03', border: `1px solid ${T.orange}`, borderRadius: 8, padding: '12px 16px', marginBottom: 20, display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+        <span style={{ fontSize: 18, flexShrink: 0 }}>⚠</span>
+        <div>
+          <div style={{ fontFamily: T.head, fontWeight: 700, color: T.orange, fontSize: 14, marginBottom: 4 }}>Override &amp; Approve — Bypass AI Verification</div>
+          <div style={{ fontFamily: T.head, fontSize: 12, color: '#fdba74', lineHeight: 1.6 }}>
+            The AI verdict for this alert is <strong style={{ color: T.orange }}>{alert.ai_verdict || 'not checked'}</strong>.
+            Approving will bypass AI verification and queue a report to the client.
+            This action is fully audited — your username, timestamp, and reason are recorded.
+          </div>
+        </div>
+      </div>
+
+      {/* Alert summary */}
+      <div style={{ background: T.surface, borderRadius: 6, padding: '10px 14px', marginBottom: 16 }}>
+        <div style={{ fontFamily: T.mono, fontSize: 11, color: T.red, marginBottom: 4 }}>{cve.cve_ids || alert.id}</div>
+        <div style={{ fontFamily: T.head, fontSize: 13, color: T.text, fontWeight: 600 }}>{cve.title || 'Untitled CVE'}</div>
+        <div style={{ fontFamily: T.mono, fontSize: 11, color: T.muted, marginTop: 4 }}>
+          Client: {alert.client?.name || '—'} · Score: {Math.round((alert.match_score || 0) * 100)}%
+        </div>
+      </div>
+
+      {/* Reason input */}
+      <div style={{ marginBottom: 16 }}>
+        <label style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, textTransform: 'uppercase', letterSpacing: '.07em', display: 'block', marginBottom: 6 }}>
+          Override Reason <span style={{ color: T.orange }}>*</span>
+        </label>
+        <textarea
+          value={reason}
+          onChange={e => setReason(e.target.value)}
+          placeholder="Explain why this alert should be approved despite a non-positive AI verdict…"
+          rows={4}
+          style={{
+            width: '100%', boxSizing: 'border-box', background: '#0d1520',
+            border: `1px solid ${reason.trim() ? T.orange : T.border}`, borderRadius: 8,
+            padding: '10px 12px', fontFamily: T.head, fontSize: 13, color: T.text,
+            resize: 'vertical', outline: 'none',
+          }}
+        />
+      </div>
+
+      {/* Acknowledgement */}
+      <div style={{ background: '#1c0a00', border: `1px solid ${T.orange}44`, borderRadius: 6, padding: '10px 14px', marginBottom: 20 }}>
+        <span style={{ fontFamily: T.head, fontSize: 12, color: '#fdba74', lineHeight: 1.6 }}>
+          I understand this bypasses AI verification and I accept responsibility for this override.
+        </span>
+      </div>
+
+      <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+        <Btn variant="ghost" onClick={onClose}>Cancel</Btn>
+        <Btn variant="orange" onClick={submit} loading={working} disabled={!reason.trim()}>
+          Override &amp; Approve — bypass AI verification
+        </Btn>
+      </div>
+    </Modal>
+  );
+}
+
 function MatchInfo({ alert }) {
   const score = Math.round(Math.min(1, Number(alert.match_score || 0)) * 100);
   const methodColor = alert.match_method === 'cpe' ? T.teal : '#7c3aed';
@@ -882,6 +971,7 @@ export function Feed({ toast, isAdmin }) {
 // ── CVE Detail Modal ───────────────────────────────────────────────────────────
 function CVEDetailModal({ alert, onClose, toast, reload }) {
   const [working, setWorking] = useState(false);
+  const [showOverride, setShowOverride] = useState(false);
   const cve = alert.cve || {};
   const verify = async () => { setWorking(true); try { const r = await alertsAPI.verify(alert.id); toast(`AI: ${r.verdict} — ${r.reason}`, r.verdict === 'MATCHED' ? 'success' : 'warn'); reload(); } catch (e) { toast(e.message, 'error'); } finally { setWorking(false); } };
   const approve = async () => { setWorking(true); try { await alertsAPI.approve(alert.id); toast('Approved — report queued'); reload(); onClose(); } catch (e) { toast(e.message, 'error'); } finally { setWorking(false); } };
@@ -989,13 +1079,28 @@ function CVEDetailModal({ alert, onClose, toast, reload }) {
             {alert.ai_recommended_action && <div style={{ fontFamily: T.head, fontSize: 12, color: T.muted, marginTop: 6 }}>Recommended: {alert.ai_recommended_action}</div>}
           </div>
         )}
+        {alert.override_reason && (
+          <div style={{ background: '#1c0a00', border: `1px solid ${T.orange}55`, borderRadius: 6, padding: '8px 12px', marginBottom: 12 }}>
+            <div style={{ fontFamily: T.mono, fontSize: 10, color: T.orange, textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 4 }}>⚠ AI Verification Overridden</div>
+            <div style={{ fontFamily: T.head, fontSize: 12, color: '#fdba74', lineHeight: 1.5 }}>
+              <strong>By:</strong> {alert.overridden_by} · <strong>At:</strong> {fmt(alert.overridden_at)}
+            </div>
+            <div style={{ fontFamily: T.head, fontSize: 12, color: '#fdba74', marginTop: 4, lineHeight: 1.5 }}>
+              <strong>Reason:</strong> {alert.override_reason}
+            </div>
+          </div>
+        )}
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           {alert.status === 'pending' && (alert.match_score || 0) >= 0.8 && <Btn variant="blue" onClick={verify} loading={working}>AI Verify</Btn>}
           {alert.status === 'pending' && <><Btn variant="success" onClick={approve} loading={working}>Approve</Btn><Btn variant="danger" onClick={reject} loading={working}>Reject</Btn></>}
+          {alert.status === 'pending' && !isVerdictPositive(alert.ai_verdict) && (
+            <Btn variant="orange" onClick={() => setShowOverride(true)} loading={working}>Override &amp; Approve</Btn>
+          )}
           {alert.status === 'rejected' && <Btn variant="orange" onClick={restore} loading={working}>Restore</Btn>}
           <Btn variant="ghost" onClick={onClose}>Close</Btn>
         </div>
       </div>
+      {showOverride && <OverrideApproveModal alert={alert} onClose={() => setShowOverride(false)} toast={toast} reload={reload} />}
     </Modal>
   );
 }
@@ -1004,6 +1109,7 @@ function CVEDetailModal({ alert, onClose, toast, reload }) {
 function AlertRow({ alert, toast, reload, selected, onToggle }) {
   const [working, setWorking] = useState(false);
   const [showModal, setShowModal] = useState(false);
+  const [showOverride, setShowOverride] = useState(false);
   const cve = alert.cve || {};
 
   const verify = async () => { setWorking(true); try { const r = await alertsAPI.verify(alert.id); toast(`AI: ${r.verdict} — ${r.reason}`, r.verdict === 'MATCHED' ? 'success' : 'warn'); reload(); } catch (e) { toast(e.message, 'error'); } finally { setWorking(false); } };
@@ -1016,6 +1122,7 @@ function AlertRow({ alert, toast, reload, selected, onToggle }) {
   return (
     <>
       {showModal && <CVEDetailModal alert={alert} onClose={() => setShowModal(false)} toast={toast} reload={reload} />}
+      {showOverride && <OverrideApproveModal alert={alert} onClose={() => setShowOverride(false)} toast={toast} reload={reload} />}
       <Card style={{ transition: 'border-color .15s, background .15s', outline: selected ? `2px solid ${T.blue}` : 'none' }}
         onMouseEnter={e => { e.currentTarget.style.borderColor = '#2a3a55'; e.currentTarget.style.background = '#131f35'; }}
         onMouseLeave={e => { e.currentTarget.style.borderColor = T.border; e.currentTarget.style.background = T.card; }}
@@ -1040,6 +1147,9 @@ function AlertRow({ alert, toast, reload, selected, onToggle }) {
             <Btn sm onClick={() => setShowModal(true)}>Details</Btn>
             {alert.status === 'pending' && (alert.match_score || 0) >= 0.8 && <Btn sm variant="blue" onClick={verify} loading={working}>AI Verify</Btn>}
             {alert.status === 'pending' && <><Btn sm variant="success" onClick={approve} loading={working}>Approve</Btn><Btn sm variant="danger" onClick={reject} loading={working}>Reject</Btn></>}
+            {alert.status === 'pending' && !isVerdictPositive(alert.ai_verdict) && (
+              <Btn sm variant="orange" onClick={() => setShowOverride(true)} loading={working}>Override</Btn>
+            )}
             {alert.status === 'rejected' && <Btn sm variant="orange" onClick={restore} loading={working}>Restore</Btn>}
           </div>
         </div>
@@ -1084,6 +1194,7 @@ function AlertRow({ alert, toast, reload, selected, onToggle }) {
 // ── Grouped view sub-components ────────────────────────────────────────────────
 function GroupClientCard({ alert, toast, reload }) {
   const [working, setWorking] = useState(false);
+  const [showOverride, setShowOverride] = useState(false);
   const score = Math.round(Math.min(1, Number(alert.match_score || 0)) * 100);
   const methodColor = alert.match_method === 'cpe' ? T.teal : '#7c3aed';
   const decColor = alert.match_decision === 'confirmed_match' ? T.green
@@ -1127,6 +1238,13 @@ function GroupClientCard({ alert, toast, reload }) {
               <AIStatus alert={alert} />
             </div>
           )}
+          {/* Override audit row */}
+          {alert.override_reason && (
+            <div style={{ marginTop: 6, background: '#1c0a00', border: `1px solid ${T.orange}44`, borderRadius: 5, padding: '5px 9px' }}>
+              <span style={{ fontFamily: T.mono, fontSize: 9, color: T.orange, textTransform: 'uppercase' }}>⚠ overridden by {alert.overridden_by}</span>
+              <div style={{ fontFamily: T.head, fontSize: 11, color: '#fdba74', marginTop: 2 }}>{alert.override_reason}</div>
+            </div>
+          )}
         </div>
 
         {/* Actions */}
@@ -1141,8 +1259,12 @@ function GroupClientCard({ alert, toast, reload }) {
               <Btn sm variant="danger" onClick={doReject} loading={working}>Reject</Btn>
             </>
           )}
+          {alert.status === 'pending' && !isVerdictPositive(alert.ai_verdict) && (
+            <Btn sm variant="orange" onClick={() => setShowOverride(true)} loading={working}>Override</Btn>
+          )}
         </div>
       </div>
+      {showOverride && <OverrideApproveModal alert={alert} onClose={() => setShowOverride(false)} toast={toast} reload={reload} />}
     </div>
   );
 }
