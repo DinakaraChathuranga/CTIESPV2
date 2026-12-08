@@ -655,3 +655,19 @@ def auto_process_alert_task(self, alert_id: str):
                 logger.warning(f"[AutoPipeline] No email for {client.name}, saved as draft")
 
     return _run(_auto())
+
+
+# ─── Custom report scheduler ──────────────────────────────────────────────────
+
+@app.task(name="workers.tasks.dispatch_report_schedules_task", time_limit=900, soft_time_limit=840)
+def dispatch_report_schedules_task():
+    """Send every report schedule whose next run time has passed."""
+    async def _dispatch():
+        from core.database import AsyncSessionLocal
+        from services.reporting.scheduler import dispatch_due
+        async with AsyncSessionLocal() as db:
+            sent = await dispatch_due(db)
+        if sent:
+            logger.info(f"[ReportScheduler] Dispatched {sent} schedule(s)")
+        return {"dispatched": sent}
+    return _run(_dispatch())
