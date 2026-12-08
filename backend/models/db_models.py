@@ -118,6 +118,12 @@ class CVE(Base):
     published_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     date_added: Mapped[datetime] = mapped_column(DateTime, default=now, index=True)
 
+    # Scheduled AI screening against client assets (every 3h, cheap model)
+    ai_screened_at: Mapped[Optional[datetime]] = mapped_column(DateTime, index=True)
+    ai_screen_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    ai_screen_model: Mapped[Optional[str]] = mapped_column(String(100))
+    ai_screen_result: Mapped[Optional[dict]] = mapped_column(JSON)
+
     alerts: Mapped[List["Alert"]] = relationship(
         "Alert", back_populates="cve",
         cascade="all, delete-orphan", passive_deletes=True,
@@ -358,3 +364,23 @@ class ReportScheduleRun(Base):
     error: Mapped[Optional[str]] = mapped_column(Text)
 
     schedule: Mapped["ReportSchedule"] = relationship("ReportSchedule", back_populates="runs")
+
+
+# ─── Match exclusions ─────────────────────────────────────────────────────────
+
+class MatchExclusion(Base):
+    """Keyword / product name ignored by all automatic matching.
+
+    A CVE whose affected products, CPE vendor/product or title contain the
+    keyword is skipped by local matching, AI screening and the auto-pipeline.
+    A client asset whose name contains the keyword is left out of automatic
+    matching too. Managed from the UI (Settings > Match exclusions).
+    """
+    __tablename__ = "match_exclusions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    keyword: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    note: Mapped[Optional[str]] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    created_by: Mapped[Optional[str]] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)

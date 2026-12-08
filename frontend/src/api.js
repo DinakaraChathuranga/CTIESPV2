@@ -182,6 +182,15 @@ export const patchTuesdayAPI = {
 };
 
 
+// ── Match exclusions (keywords ignored by all automatic matching) ───────────
+export const exclusionsAPI = {
+  list:    ()          => http.get('/match-exclusions'),
+  preview: (keyword)   => http.get('/match-exclusions/preview', { params: { keyword } }),
+  create:  (data)      => http.post('/match-exclusions', data),
+  update:  (id, data)  => http.patch(`/match-exclusions/${id}`, data),
+  delete:  (id)        => http.delete(`/match-exclusions/${id}`),
+};
+
 // ── Custom Report Scheduler API ──────────────────────────────────────────────
 export const schedulesAPI = {
   list:   ()             => http.get('/report-schedules'),

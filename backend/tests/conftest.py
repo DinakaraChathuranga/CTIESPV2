@@ -72,6 +72,8 @@ async def _db_schema():
         else:
             names = ", ".join(t.name for t in Base.metadata.sorted_tables)
             await conn.execute(text(f"TRUNCATE {names} CASCADE"))
+    from services.matching.exclusions import invalidate_cache
+    invalidate_cache()
     yield
 
 
