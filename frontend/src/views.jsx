@@ -8,6 +8,7 @@ import {
 } from './ui.jsx';
 import {
   clientsAPI, cvesAPI, alertsAPI, reportsAPI, samplesAPI, systemAPI, authAPI, notificationsAPI,
+  patchTuesdayAPI,
 } from './api.js';
 
 const fmt = d => d ? format(new Date(d), 'dd MMM yyyy HH:mm') : '—';
@@ -21,6 +22,38 @@ const INIT_CVE = {
   attack_vector: 'Remote (Unauthenticated)', remediation: '', refs: '',
   direct_client_id: '', direct_asset_name: '',
 };
+
+// Scheduled AI screening (cheap model, every 3h) result for a CVE
+function AIScreenTag({ cve }) {
+  if (!cve.ai_screened_at) return <Tag color={T.muted}>AI screen: queued</Tag>;
+  if (cve.ai_screen_result?.skipped === 'excluded') return <Tag color={T.muted}>AI screen: excluded ({cve.ai_screen_result.keyword})</Tag>;
+  const matches = cve.ai_screen_result?.matches || [];
+  const hits = matches.filter(m => m.verdict === 'MATCHED').length;
+  if (hits) return <Tag color={T.orange}>AI screen: {hits} asset match{hits > 1 ? 'es' : ''}</Tag>;
+  if (matches.length) return <Tag color={T.yellow}>AI screen: uncertain</Tag>;
+  return <Tag color={T.green}>AI screen: no client match</Tag>;
+}
+
+function AIScreenMatches({ cve }) {
+  const matches = cve.ai_screen_result?.matches || [];
+  if (!cve.ai_screened_at) return null;
+  return (
+    <div style={{ margin: '8px 0 10px' }}>
+      <SmallMuted>
+        {cve.ai_screen_result?.skipped === 'excluded'
+          ? `AI screening skipped: matches exclusion keyword '${cve.ai_screen_result.keyword}'`
+          : cve.ai_screen_result?.candidates === 0
+            ? 'AI screening: no related client asset, so no AI call was needed'
+            : `AI screening (${cve.ai_screen_model || 'model'}): ${matches.length ? '' : 'no client asset affected'}`}
+      </SmallMuted>
+      {matches.map((m, i) => (
+        <div key={i} style={{ fontFamily: T.head, fontSize: 12, color: T.subtle, marginTop: 4 }}>
+          <b style={{ color: m.verdict === 'MATCHED' ? T.orange : T.yellow }}>{m.verdict}</b> {Math.round((m.confidence || 0) * 100)}% · {m.asset_name} ({(m.clients || []).join(', ')}) — {m.reason}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 function SmallMuted({ children }) {
   return <span style={{ fontFamily: T.mono, fontSize: 10, color: T.muted }}>{children}</span>;
@@ -53,6 +86,88 @@ function AIStatus({ alert, compact }) {
         </span>
       )}
     </span>
+  );
+}
+
+
+// ── Override & Approve modal ───────────────────────────────────────────────────
+function OverrideApproveModal({ alert, onClose, toast, reload }) {
+  const [reason, setReason] = useState('');
+  const [working, setWorking] = useState(false);
+  const cve = alert.cve || {};
+
+  const submit = async () => {
+    if (!reason.trim()) { toast('A reason is required to override', 'error'); return; }
+    setWorking(true);
+    try {
+      await alertsAPI.overrideApprove(alert.id, reason.trim());
+      toast('Override approved — report queued', 'success');
+      reload();
+      onClose();
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  return (
+    <Modal onClose={onClose} width={540}>
+      {/* Warning header */}
+      <div style={{ background: '#451a03', border: `1px solid ${T.orange}`, borderRadius: 8, padding: '12px 16px', marginBottom: 20, display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+        <span style={{ fontSize: 18, flexShrink: 0 }}>⚠</span>
+        <div>
+          <div style={{ fontFamily: T.head, fontWeight: 700, color: T.orange, fontSize: 14, marginBottom: 4 }}>Override &amp; Approve — Manual Analyst Decision</div>
+          <div style={{ fontFamily: T.head, fontSize: 12, color: '#fdba74', lineHeight: 1.6 }}>
+            The AI verdict for this alert is <strong style={{ color: T.orange }}>{alert.ai_verdict || 'not checked'}</strong>.
+            Approving will bypass AI verification and queue a report to the client.
+            This action is fully audited — your username, timestamp, and reason are recorded.
+          </div>
+        </div>
+      </div>
+
+      {/* Alert summary */}
+      <div style={{ background: T.surface, borderRadius: 6, padding: '10px 14px', marginBottom: 16 }}>
+        <div style={{ fontFamily: T.mono, fontSize: 11, color: T.red, marginBottom: 4 }}>{cve.cve_ids || alert.id}</div>
+        <div style={{ fontFamily: T.head, fontSize: 13, color: T.text, fontWeight: 600 }}>{cve.title || 'Untitled CVE'}</div>
+        <div style={{ fontFamily: T.mono, fontSize: 11, color: T.muted, marginTop: 4 }}>
+          Client: {alert.client?.name || '—'} · Score: {Math.round((alert.match_score || 0) * 100)}%
+        </div>
+      </div>
+
+      {/* Reason input */}
+      <div style={{ marginBottom: 16 }}>
+        <label style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, textTransform: 'uppercase', letterSpacing: '.07em', display: 'block', marginBottom: 6 }}>
+          Override Reason <span style={{ color: T.orange }}>*</span>
+        </label>
+        <textarea
+          value={reason}
+          onChange={e => setReason(e.target.value)}
+          placeholder="Explain why this alert should be approved despite a non-positive AI verdict…"
+          rows={4}
+          style={{
+            width: '100%', boxSizing: 'border-box', background: '#0d1520',
+            border: `1px solid ${reason.trim() ? T.orange : T.border}`, borderRadius: 8,
+            padding: '10px 12px', fontFamily: T.head, fontSize: 13, color: T.text,
+            resize: 'vertical', outline: 'none',
+          }}
+        />
+      </div>
+
+      {/* Acknowledgement */}
+      <div style={{ background: '#1c0a00', border: `1px solid ${T.orange}44`, borderRadius: 6, padding: '10px 14px', marginBottom: 20 }}>
+        <span style={{ fontFamily: T.head, fontSize: 12, color: '#fdba74', lineHeight: 1.6 }}>
+          I understand this bypasses the AI verification and match-score checks and I accept responsibility for this override.
+        </span>
+      </div>
+
+      <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+        <Btn variant="ghost" onClick={onClose}>Cancel</Btn>
+        <Btn variant="orange" onClick={submit} loading={working} disabled={!reason.trim()}>
+          Override &amp; Approve — bypass AI verification
+        </Btn>
+      </div>
+    </Modal>
   );
 }
 
@@ -493,6 +608,264 @@ export function Clients({ toast, isAdmin }) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// CVE REMATCH MODAL
+// ═══════════════════════════════════════════════════════════════════════════════
+
+function CVERematchModal({ cve, clients, onClose, toast }) {
+  const [mode, setMode] = useState('direct');
+  const [selectedClientIds, setSelectedClientIds] = useState([]);
+  const [selectedAssets, setSelectedAssets] = useState([]);
+  const [running, setRunning] = useState(false);
+  const [result, setResult] = useState(null);
+  const [logs, setLogs] = useState(null);
+  const [loadingLogs, setLoadingLogs] = useState(true);
+
+  // single-client asset panel only appears when exactly one client is ticked
+  const singleSelected = useMemo(
+    () => selectedClientIds.length === 1 ? (clients || []).find(c => c.id === selectedClientIds[0]) : null,
+    [clients, selectedClientIds],
+  );
+
+  const toggleClient = id => {
+    setSelectedClientIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
+    setSelectedAssets([]);
+  };
+
+  useEffect(() => {
+    cvesAPI.rematchLogs(cve.id)
+      .then(setLogs)
+      .catch(() => setLogs([]))
+      .finally(() => setLoadingLogs(false));
+  }, [cve.id, result]);
+
+  const toggleAsset = name => {
+    setSelectedAssets(prev =>
+      prev.includes(name) ? prev.filter(a => a !== name) : [...prev, name]
+    );
+  };
+
+  const run = async () => {
+    if (mode === 'direct' && selectedClientIds.length === 0) return toast('Select at least one client', 'error');
+    setRunning(true);
+    setResult(null);
+    try {
+      const payload = mode === 'direct'
+        ? { client_ids: selectedClientIds, asset_names: selectedAssets.length ? selectedAssets : null }
+        : { client_id: null, asset_names: null };
+      const r = await cvesAPI.rematch(cve.id, payload);
+      setResult(r);
+      const created = r.alerts_created ?? 0;
+      const skipped = r.alerts_skipped ?? 0;
+      const msg = created > 0
+        ? `${created} alert(s) created`
+        : skipped > 0
+          ? `${skipped} alert(s) already existed — nothing new created`
+          : `No alerts created`;
+      toast(msg, created > 0 ? 'success' : 'warn');
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const modeTab = (val, label) => (
+    <button
+      onClick={() => { setMode(val); setSelectedClientIds([]); setSelectedAssets([]); setResult(null); }}
+      style={{
+        padding: '6px 16px', fontFamily: T.head, fontSize: 12, fontWeight: 600, cursor: 'pointer',
+        border: 'none', borderBottom: mode === val ? `2px solid ${T.blue}` : '2px solid transparent',
+        background: 'transparent', color: mode === val ? T.blue : T.muted,
+      }}
+    >{label}</button>
+  );
+
+  return (
+    <Modal onClose={onClose} width={720}>
+      {/* Header */}
+      <div style={{ marginBottom: 18 }}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>
+          <span style={{ fontFamily: T.mono, fontSize: 13, color: T.red, fontWeight: 700 }}>{cve.cve_ids}</span>
+          <Badge sev={cve.severity} />
+          {cve.is_kev && <Tag color={T.red}>KEV</Tag>}
+        </div>
+        <div style={{ fontFamily: T.head, fontSize: 14, fontWeight: 700, color: T.text, marginBottom: 4 }}>{cve.title}</div>
+        <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted }}>
+          Manually trigger CVE-to-asset matching and generate alerts for this existing CVE.
+        </div>
+      </div>
+
+      {/* Mode tabs */}
+      <div style={{ borderBottom: `1px solid ${T.border}`, marginBottom: 18, display: 'flex', gap: 0 }}>
+        {modeTab('direct', 'Direct Client Alert')}
+        {modeTab('engine', 'Full Matching Engine')}
+      </div>
+
+      {mode === 'direct' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {/* Client multi-select */}
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+              <Lbl>Customers / Tenants * {selectedClientIds.length > 0 && `(${selectedClientIds.length} selected)`}</Lbl>
+              <div style={{ display: 'flex', gap: 10 }}>
+                <button onClick={() => { setSelectedClientIds((clients || []).map(c => c.id)); setSelectedAssets([]); }}
+                  style={{ background: 'none', border: 'none', color: T.blue, fontFamily: T.head, fontSize: 11, cursor: 'pointer', padding: 0 }}>
+                  Select All
+                </button>
+                <button onClick={() => { setSelectedClientIds([]); setSelectedAssets([]); }}
+                  style={{ background: 'none', border: 'none', color: T.muted, fontFamily: T.head, fontSize: 11, cursor: 'pointer', padding: 0 }}>
+                  Clear
+                </button>
+              </div>
+            </div>
+            <div style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 8, padding: '8px 12px', maxHeight: 200, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {(clients || []).map(c => (
+                <label key={c.id} style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '2px 0' }}>
+                  <input
+                    type="checkbox"
+                    checked={selectedClientIds.includes(c.id)}
+                    onChange={() => toggleClient(c.id)}
+                    style={{ width: 14, height: 14, flexShrink: 0 }}
+                  />
+                  <span style={{ fontFamily: T.head, fontSize: 12, color: T.text }}>{c.name}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {/* Asset panel — only when exactly one client is ticked */}
+          {singleSelected && (singleSelected.assets || []).filter(a => !a.excluded).length > 0 && (
+            <div>
+              <Lbl>Assets for {singleSelected.name} (optional — leave all unchecked to match without a specific asset)</Lbl>
+              <div style={{ background: T.surface, border: `1px solid ${T.border}`, borderRadius: 8, padding: '10px 12px', maxHeight: 150, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {(singleSelected.assets || []).filter(a => !a.excluded).map(a => (
+                  <label key={a.id} style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={selectedAssets.includes(a.asset_name)}
+                      onChange={() => toggleAsset(a.asset_name)}
+                      style={{ width: 14, height: 14 }}
+                    />
+                    <span style={{ fontFamily: T.head, fontSize: 12, color: T.text }}>{a.asset_name}</span>
+                    {a.cpe_string && <span style={{ fontFamily: T.mono, fontSize: 9, color: T.muted }}>{a.cpe_string}</span>}
+                  </label>
+                ))}
+              </div>
+              {selectedAssets.length > 0 && (
+                <div style={{ fontFamily: T.mono, fontSize: 10, color: T.blue, marginTop: 4 }}>
+                  {selectedAssets.length} asset(s) selected
+                </div>
+              )}
+            </div>
+          )}
+          {selectedClientIds.length > 1 && (
+            <div style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>
+              Asset selection is available when a single client is selected.
+            </div>
+          )}
+          {singleSelected && (singleSelected.assets || []).filter(a => !a.excluded).length === 0 && (
+            <div style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>This client has no active assets.</div>
+          )}
+        </div>
+      )}
+
+      {mode === 'engine' && (
+        <div style={{ background: T.surface, borderRadius: 8, padding: '14px 16px', fontFamily: T.head, fontSize: 13, color: T.subtle, lineHeight: 1.7 }}>
+          The full matching engine will run this CVE against <strong style={{ color: T.text }}>all clients and their assets</strong>.
+          Clients that already have an alert for this CVE will be skipped automatically.
+          This is equivalent to what happens automatically when a CVE is first ingested.
+        </div>
+      )}
+
+      {/* Result */}
+      {result && (
+        <div style={{
+          marginTop: 16, background: result.alerts_created > 0 ? '#0d2010' : T.surface,
+          border: `1px solid ${result.alerts_created > 0 ? T.green + '44' : T.border}`,
+          borderRadius: 8, padding: '12px 16px',
+        }}>
+          <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 8 }}>Result</div>
+          <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap', marginBottom: (result.per_client_results || []).length > 0 ? 10 : 0 }}>
+            <KV label="Alerts Created" value={<span style={{ color: result.alerts_created > 0 ? T.green : T.muted, fontWeight: 700 }}>{result.alerts_created}</span>} />
+            <KV label="Skipped" value={result.alerts_skipped} />
+            <KV label="Mode" value={<Tag>{result.match_mode}</Tag>} />
+          </div>
+          {/* Per-client result rows */}
+          {(result.per_client_results || []).length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              {result.per_client_results.map(r => (
+                <div key={r.client_id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontFamily: T.head, fontSize: 12 }}>
+                  <span style={{ color: r.result === 'created' ? T.green : r.result === 'skipped' ? T.muted : T.red, fontWeight: 700, width: 12, textAlign: 'center' }}>
+                    {r.result === 'created' ? '✓' : r.result === 'skipped' ? '—' : '✗'}
+                  </span>
+                  <span style={{ color: T.text, minWidth: 120 }}>{r.client_name || r.client_id}</span>
+                  {r.reason && <span style={{ color: T.muted, fontSize: 11 }}>({r.reason})</span>}
+                </div>
+              ))}
+            </div>
+          )}
+          {/* Fallback for full-engine mode (no per_client_results) */}
+          {(result.per_client_results || []).length === 0 && (result.matched_clients || []).length > 0 && (
+            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+              {result.matched_clients.map(n => <Tag key={n} color={T.green}>{n}</Tag>)}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Buttons */}
+      <div style={{ display: 'flex', gap: 8, marginTop: 20 }}>
+        <Btn variant="primary" onClick={run} loading={running}>
+          {mode === 'direct' ? 'Create Direct Alert' : 'Run Matching Engine'}
+        </Btn>
+        <Btn variant="ghost" onClick={onClose}>Close</Btn>
+      </div>
+
+      {/* Audit log */}
+      <div style={{ marginTop: 24, paddingTop: 16, borderTop: `1px solid ${T.border}` }}>
+        <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 10 }}>
+          Audit Trail
+        </div>
+        {loadingLogs ? (
+          <div style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>Loading…</div>
+        ) : (logs || []).length === 0 ? (
+          <div style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>No rematch operations recorded yet.</div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 220, overflowY: 'auto' }}>
+            {(logs || []).map(log => (
+              <div key={log.id} style={{ background: T.surface, borderRadius: 6, padding: '8px 12px', border: `1px solid ${T.border}` }}>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <Tag color={log.match_mode === 'direct' ? T.blue : T.teal}>{log.match_mode}</Tag>
+                  <span style={{ fontFamily: T.head, fontWeight: 600, fontSize: 12, color: T.text }}>
+                    {log.alerts_created > 0 ? `${log.alerts_created} alert(s) created` : log.alerts_skipped > 0 ? 'Already existed' : 'No matches'}
+                  </span>
+                  <span style={{ flex: 1 }} />
+                  <span style={{ fontFamily: T.mono, fontSize: 10, color: T.muted }}>
+                    {log.triggered_by} · {fmt(log.triggered_at)}
+                  </span>
+                </div>
+                {log.client_name && (
+                  <div style={{ fontFamily: T.head, fontSize: 11, color: T.subtle, marginTop: 4 }}>
+                    Client: {log.client_name}
+                    {(log.asset_names || []).length > 0 && ` · Assets: ${log.asset_names.join(', ')}`}
+                  </div>
+                )}
+                {(log.result_summary?.matched_clients || []).length > 0 && !log.client_name && (
+                  <div style={{ fontFamily: T.head, fontSize: 11, color: T.subtle, marginTop: 4 }}>
+                    Matched: {log.result_summary.matched_clients.join(', ')}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // CVE FEED
 // ═══════════════════════════════════════════════════════════════════════════════
 
@@ -509,6 +882,7 @@ export function Feed({ toast, isAdmin }) {
   const [expanded, setExpanded] = useState({});
   const [clients, setClients] = useState([]);
   const [backfilling, setBackfilling] = useState(false);
+  const [rematchCve, setRematchCve] = useState(null);
   const { confirm, Dialog } = useConfirm();
 
   useEffect(() => setPage(0), [sev, search, kev]);
@@ -586,19 +960,24 @@ export function Feed({ toast, isAdmin }) {
       </div>
 
       {Dialog}
+      {rematchCve && <CVERematchModal cve={rematchCve} clients={clients} toast={toast} onClose={() => setRematchCve(null)} />}
       {loading ? <LoadingPage message="Loading CVE feed…" /> : <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {(list || []).map(c => {
           const isExp = expanded[c.id];
           return <Card key={c.id} glow={c.severity === 'CRITICAL' ? T.redGlow : undefined}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
               <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 7 }}><Badge sev={c.severity} /><Tag color={T.red}>{c.cve_ids}</Tag>{c.is_kev && <Tag color={T.red}>KEV</Tag>}{c.cvss_score && <Tag>CVSS {c.cvss_score}</Tag>}{c.epss_score && <Tag color={T.yellow}>EPSS {(c.epss_score * 100).toFixed(1)}%</Tag>}<Tag>{c.source}</Tag></div>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 7 }}><Badge sev={c.severity} /><Tag color={T.red}>{c.cve_ids}</Tag>{c.is_kev && <Tag color={T.red}>KEV</Tag>}{c.cvss_score && <Tag>CVSS {c.cvss_score}</Tag>}{c.epss_score && <Tag color={T.yellow}>EPSS {(c.epss_score * 100).toFixed(1)}%</Tag>}<Tag>{c.source}</Tag><AIScreenTag cve={c} /></div>
                 <div style={{ fontFamily: T.head, fontWeight: 600, fontSize: 14, color: T.text, marginBottom: 6 }}>{c.title}</div>
                 <div style={{ marginBottom: 8 }}><PriorityBar score={c.priority_score} /></div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>{(c.affected_products || []).slice(0, 6).map(p => <Tag key={p}>{p}</Tag>)}</div>
-                {isExp && <div style={{ marginTop: 14, paddingTop: 14, borderTop: `1px solid ${T.border}` }}>{c.description && <div style={{ fontFamily: T.head, fontSize: 12, color: T.subtle, lineHeight: 1.65, marginBottom: 10 }}>{c.description}</div>}<div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>{c.attack_vector && <KV label="Attack Vector" value={c.attack_vector} />}{c.attack_complexity && <KV label="Complexity" value={c.attack_complexity} />}{c.epss_percentile && <KV label="EPSS Percentile" value={`${(c.epss_percentile * 100).toFixed(1)}th percentile`} />}</div>{(c.refs || []).slice(0, 10).map(r => <a key={r} href={r} target="_blank" rel="noreferrer" style={{ display: 'block', fontFamily: T.mono, fontSize: 10, color: T.blue, wordBreak: 'break-all', marginBottom: 3 }}>{r}</a>)}</div>}
+                {isExp && <div style={{ marginTop: 14, paddingTop: 14, borderTop: `1px solid ${T.border}` }}>{c.description && <div style={{ fontFamily: T.head, fontSize: 12, color: T.subtle, lineHeight: 1.65, marginBottom: 10 }}>{c.description}</div>}<div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>{c.attack_vector && <KV label="Attack Vector" value={c.attack_vector} />}{c.attack_complexity && <KV label="Complexity" value={c.attack_complexity} />}{c.epss_percentile && <KV label="EPSS Percentile" value={`${(c.epss_percentile * 100).toFixed(1)}th percentile`} />}</div><AIScreenMatches cve={c} />{(c.refs || []).slice(0, 10).map(r => <a key={r} href={r} target="_blank" rel="noreferrer" style={{ display: 'block', fontFamily: T.mono, fontSize: 10, color: T.blue, wordBreak: 'break-all', marginBottom: 3 }}>{r}</a>)}</div>}
               </div>
-              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}><Btn sm onClick={() => setExpanded(e => ({ ...e, [c.id]: !e[c.id] }))}>{isExp ? '▲' : 'Details'}</Btn>{isAdmin && <Btn sm variant="danger" onClick={() => del(c)}>Delete</Btn>}</div>
+              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                <Btn sm onClick={() => setExpanded(e => ({ ...e, [c.id]: !e[c.id] }))}>{isExp ? '▲' : 'Details'}</Btn>
+                {isAdmin && <Btn sm variant="blue" onClick={() => setRematchCve(c)} title="Manually trigger matching and alert generation for this CVE">⟳ Trigger Match</Btn>}
+                {isAdmin && <Btn sm variant="danger" onClick={() => del(c)}>Delete</Btn>}
+              </div>
             </div>
           </Card>;
         })}
@@ -617,6 +996,7 @@ export function Feed({ toast, isAdmin }) {
 // ── CVE Detail Modal ───────────────────────────────────────────────────────────
 function CVEDetailModal({ alert, onClose, toast, reload }) {
   const [working, setWorking] = useState(false);
+  const [showOverride, setShowOverride] = useState(false);
   const cve = alert.cve || {};
   const verify = async () => { setWorking(true); try { const r = await alertsAPI.verify(alert.id); toast(`AI: ${r.verdict} — ${r.reason}`, r.verdict === 'MATCHED' ? 'success' : 'warn'); reload(); } catch (e) { toast(e.message, 'error'); } finally { setWorking(false); } };
   const approve = async () => { setWorking(true); try { await alertsAPI.approve(alert.id); toast('Approved — report queued'); reload(); onClose(); } catch (e) { toast(e.message, 'error'); } finally { setWorking(false); } };
@@ -724,13 +1104,28 @@ function CVEDetailModal({ alert, onClose, toast, reload }) {
             {alert.ai_recommended_action && <div style={{ fontFamily: T.head, fontSize: 12, color: T.muted, marginTop: 6 }}>Recommended: {alert.ai_recommended_action}</div>}
           </div>
         )}
+        {alert.override_reason && (
+          <div style={{ background: '#1c0a00', border: `1px solid ${T.orange}55`, borderRadius: 6, padding: '8px 12px', marginBottom: 12 }}>
+            <div style={{ fontFamily: T.mono, fontSize: 10, color: T.orange, textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 4 }}>⚠ AI Verification Overridden</div>
+            <div style={{ fontFamily: T.head, fontSize: 12, color: '#fdba74', lineHeight: 1.5 }}>
+              <strong>By:</strong> {alert.overridden_by} · <strong>At:</strong> {fmt(alert.overridden_at)}
+            </div>
+            <div style={{ fontFamily: T.head, fontSize: 12, color: '#fdba74', marginTop: 4, lineHeight: 1.5 }}>
+              <strong>Reason:</strong> {alert.override_reason}
+            </div>
+          </div>
+        )}
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           {alert.status === 'pending' && (alert.match_score || 0) >= 0.8 && <Btn variant="blue" onClick={verify} loading={working}>AI Verify</Btn>}
           {alert.status === 'pending' && <><Btn variant="success" onClick={approve} loading={working}>Approve</Btn><Btn variant="danger" onClick={reject} loading={working}>Reject</Btn></>}
+          {alert.status === 'pending' && (
+            <Btn variant="orange" onClick={() => setShowOverride(true)} loading={working}>Override &amp; Approve</Btn>
+          )}
           {alert.status === 'rejected' && <Btn variant="orange" onClick={restore} loading={working}>Restore</Btn>}
           <Btn variant="ghost" onClick={onClose}>Close</Btn>
         </div>
       </div>
+      {showOverride && <OverrideApproveModal alert={alert} onClose={() => setShowOverride(false)} toast={toast} reload={reload} />}
     </Modal>
   );
 }
@@ -739,6 +1134,7 @@ function CVEDetailModal({ alert, onClose, toast, reload }) {
 function AlertRow({ alert, toast, reload, selected, onToggle }) {
   const [working, setWorking] = useState(false);
   const [showModal, setShowModal] = useState(false);
+  const [showOverride, setShowOverride] = useState(false);
   const cve = alert.cve || {};
 
   const verify = async () => { setWorking(true); try { const r = await alertsAPI.verify(alert.id); toast(`AI: ${r.verdict} — ${r.reason}`, r.verdict === 'MATCHED' ? 'success' : 'warn'); reload(); } catch (e) { toast(e.message, 'error'); } finally { setWorking(false); } };
@@ -751,6 +1147,7 @@ function AlertRow({ alert, toast, reload, selected, onToggle }) {
   return (
     <>
       {showModal && <CVEDetailModal alert={alert} onClose={() => setShowModal(false)} toast={toast} reload={reload} />}
+      {showOverride && <OverrideApproveModal alert={alert} onClose={() => setShowOverride(false)} toast={toast} reload={reload} />}
       <Card style={{ transition: 'border-color .15s, background .15s', outline: selected ? `2px solid ${T.blue}` : 'none' }}
         onMouseEnter={e => { e.currentTarget.style.borderColor = '#2a3a55'; e.currentTarget.style.background = '#131f35'; }}
         onMouseLeave={e => { e.currentTarget.style.borderColor = T.border; e.currentTarget.style.background = T.card; }}
@@ -775,6 +1172,9 @@ function AlertRow({ alert, toast, reload, selected, onToggle }) {
             <Btn sm onClick={() => setShowModal(true)}>Details</Btn>
             {alert.status === 'pending' && (alert.match_score || 0) >= 0.8 && <Btn sm variant="blue" onClick={verify} loading={working}>AI Verify</Btn>}
             {alert.status === 'pending' && <><Btn sm variant="success" onClick={approve} loading={working}>Approve</Btn><Btn sm variant="danger" onClick={reject} loading={working}>Reject</Btn></>}
+            {alert.status === 'pending' && (
+              <Btn sm variant="orange" onClick={() => setShowOverride(true)} loading={working}>Override</Btn>
+            )}
             {alert.status === 'rejected' && <Btn sm variant="orange" onClick={restore} loading={working}>Restore</Btn>}
           </div>
         </div>
@@ -819,6 +1219,7 @@ function AlertRow({ alert, toast, reload, selected, onToggle }) {
 // ── Grouped view sub-components ────────────────────────────────────────────────
 function GroupClientCard({ alert, toast, reload }) {
   const [working, setWorking] = useState(false);
+  const [showOverride, setShowOverride] = useState(false);
   const score = Math.round(Math.min(1, Number(alert.match_score || 0)) * 100);
   const methodColor = alert.match_method === 'cpe' ? T.teal : '#7c3aed';
   const decColor = alert.match_decision === 'confirmed_match' ? T.green
@@ -862,6 +1263,13 @@ function GroupClientCard({ alert, toast, reload }) {
               <AIStatus alert={alert} />
             </div>
           )}
+          {/* Override audit row */}
+          {alert.override_reason && (
+            <div style={{ marginTop: 6, background: '#1c0a00', border: `1px solid ${T.orange}44`, borderRadius: 5, padding: '5px 9px' }}>
+              <span style={{ fontFamily: T.mono, fontSize: 9, color: T.orange, textTransform: 'uppercase' }}>⚠ overridden by {alert.overridden_by}</span>
+              <div style={{ fontFamily: T.head, fontSize: 11, color: '#fdba74', marginTop: 2 }}>{alert.override_reason}</div>
+            </div>
+          )}
         </div>
 
         {/* Actions */}
@@ -876,8 +1284,12 @@ function GroupClientCard({ alert, toast, reload }) {
               <Btn sm variant="danger" onClick={doReject} loading={working}>Reject</Btn>
             </>
           )}
+          {alert.status === 'pending' && (
+            <Btn sm variant="orange" onClick={() => setShowOverride(true)} loading={working}>Override</Btn>
+          )}
         </div>
       </div>
+      {showOverride && <OverrideApproveModal alert={alert} onClose={() => setShowOverride(false)} toast={toast} reload={reload} />}
     </div>
   );
 }
@@ -983,9 +1395,6 @@ export function Alerts({ toast, onCountChange }) {
   const [dismissing, setDismissing] = useState(false);
 
   useEffect(() => { clientsAPI.list().then(setClients).catch(() => setClients([])); }, []);
-  useEffect(() => {
-    alertsAPI.batches().then(d => setBatches(Array.isArray(d) ? d : [])).catch(() => setBatches([]));
-  }, [list]);
 
   const params = {
     status: status || undefined,
@@ -1005,6 +1414,10 @@ export function Alerts({ toast, onCountChange }) {
     () => mode === 'grouped' ? alertsAPI.grouped(params) : alertsAPI.list({ ...params, limit: 300 }),
     [mode, status, severity, search, minScore, kevOnly, clientId, matchMethod, dateFrom, dateTo, sortBy, sortDir, batchId],
   );
+
+  useEffect(() => {
+    alertsAPI.batches().then(d => setBatches(Array.isArray(d) ? d : [])).catch(() => setBatches([]));
+  }, [list]);
 
   useEffect(() => { alertsAPI.stats().then(s => onCountChange?.('alerts', s.pending || 0)).catch(() => {}); }, [list]);
 
@@ -1206,7 +1619,7 @@ export function Alerts({ toast, onCountChange }) {
               type="date"
               value={dateFrom}
               onChange={e => setDateFrom(e.target.value)}
-              style={{ fontFamily: T.mono, fontSize: 12, background: T.surface, color: T.fg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', outline: 'none' }}
+              style={{ fontFamily: T.mono, fontSize: 12, background: T.surface, color: T.text, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', outline: 'none' }}
             />
           </div>
 
@@ -1216,7 +1629,7 @@ export function Alerts({ toast, onCountChange }) {
               type="date"
               value={dateTo}
               onChange={e => setDateTo(e.target.value)}
-              style={{ fontFamily: T.mono, fontSize: 12, background: T.surface, color: T.fg, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', outline: 'none' }}
+              style={{ fontFamily: T.mono, fontSize: 12, background: T.surface, color: T.text, border: `1px solid ${T.border}`, borderRadius: 6, padding: '6px 10px', outline: 'none' }}
             />
           </div>
 
@@ -1235,7 +1648,7 @@ export function Alerts({ toast, onCountChange }) {
               onClick={() => setSortDir(d => d === 'asc' ? 'desc' : 'asc')}
               title={sortDir === 'asc' ? 'Ascending — click to switch' : 'Descending — click to switch'}
               style={{
-                background: T.surface, color: T.fg, border: `1px solid ${T.border}`,
+                background: T.surface, color: T.text, border: `1px solid ${T.border}`,
                 borderRadius: 6, padding: '6px 10px', cursor: 'pointer',
                 fontFamily: T.mono, fontSize: 13, lineHeight: 1,
               }}
@@ -1936,6 +2349,380 @@ export function Notifications({ toast }) {
           {!(list || []).length && <Empty icon="!" message="No notification recipients configured yet." />}
         </div>
       )}
+    </div>
+  );
+}
+
+
+// ── Patch Tuesday: bulk client bulletin composer ──────────────────────────────
+
+const PT_DEFAULT_BODY = `Hi Team,
+
+Microsoft has released its [MONTH YEAR] Patch Tuesday security updates, addressing [TOTAL] vulnerabilities, including [N] Critical and [N] Important vulnerabilities. The updates cover a broad range of Microsoft products and services, including Windows, Windows Server, Active Directory, Exchange Server, SharePoint Server, SQL Server, Azure, and developer tools.
+
+[Describe any actively-exploited zero-days / CISA KEV entries here, e.g.:]
+- CVE-XXXX-XXXXX – [title]
+- CVE-XXXX-XXXXX – [title]
+
+[Call out notable Critical / network-reachable RCEs here with CVSS scores.]
+
+Organisations should prioritise vulnerabilities based on active exploitation, exposure, severity, and business criticality. Applying these updates promptly will help reduce the risk of exploitation and protect enterprise environments.`;
+
+export function PatchTuesday({ toast }) {
+  const [subject,     setSubject]     = useState('[MONTH YEAR] Patch Tuesday Security Updates');
+  const [body,        setBody]        = useState(PT_DEFAULT_BODY);
+  const [pdfFile,     setPdfFile]     = useState(null);
+  const [selectedIds, setSelectedIds] = useState(new Set());
+  const [testSending, setTestSending] = useState(false);
+  const [sending,     setSending]     = useState(false);
+  const [results,     setResults]     = useState(null);
+  const [showConfirm, setShowConfirm] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+
+  const { data: clients, loading: clientsLoading }      = useAsync(() => clientsAPI.list(), []);
+  const { data: historyData, reload: reloadHistory }    = useAsync(() => patchTuesdayAPI.history(50), []);
+
+  const allSelected = !!(clients && clients.length > 0 && selectedIds.size === clients.length);
+
+  const toggleAll = () => {
+    if (allSelected) setSelectedIds(new Set());
+    else setSelectedIds(new Set((clients || []).map(c => c.id)));
+  };
+
+  const toggleClient = id => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+
+  const selectedClients = (clients || []).filter(c => selectedIds.has(c.id));
+
+  const handlePdf = e => {
+    const f = e.target.files?.[0] || null;
+    if (!f) { setPdfFile(null); return; }
+    if (!f.type.includes('pdf') && !f.name.toLowerCase().endsWith('.pdf')) {
+      toast('Only PDF files are accepted', 'error');
+      e.target.value = '';
+      return;
+    }
+    if (f.size > 3 * 1024 * 1024) {
+      toast(`PDF is ${Math.round(f.size / 1024)} KB — exceeds the 3 MB limit`, 'error');
+      e.target.value = '';
+      return;
+    }
+    setPdfFile(f);
+  };
+
+  const doSend = async (testMode) => {
+    if (!subject.trim()) return toast('Subject cannot be empty', 'error');
+    if (!body.trim())    return toast('Message body cannot be empty', 'error');
+    if (!testMode && selectedIds.size === 0) return toast('Select at least one client', 'error');
+
+    const fd = new FormData();
+    fd.append('subject', subject.trim());
+    fd.append('body',    body.trim());
+    fd.append('test',    testMode ? 'true' : 'false');
+    if (!testMode) selectedClients.forEach(c => fd.append('client_ids', c.id));
+    if (pdfFile) fd.append('pdf', pdfFile);
+
+    testMode ? setTestSending(true) : setSending(true);
+    setResults(null);
+    try {
+      const r = await patchTuesdayAPI.send(fd);
+      setResults({ test: testMode, ...r });
+      reloadHistory();
+      if (r.ok) toast(testMode ? 'Test email sent' : `Sent to ${r.sent} client(s)`, 'success');
+      else      toast(`${r.failed} send(s) failed — see results below`, 'error');
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      testMode ? setTestSending(false) : setSending(false);
+      setShowConfirm(false);
+    }
+  };
+
+  return (
+    <div className="slide-in" style={{ padding: 32 }}>
+      <SectionHead
+        title="Patch Tuesday Bulletin"
+        sub="Compose and send a bulk security bulletin to selected clients via Microsoft Graph. Each client receives an individual email — one failure does not block others."
+      />
+
+      {/* ── Compose ── */}
+      <Card style={{ marginBottom: 18 }}>
+        <div style={{ fontFamily: T.head, fontSize: 13, color: T.text, fontWeight: 700, marginBottom: 16 }}>
+          Compose Message
+        </div>
+
+        <div style={{ marginBottom: 14 }}>
+          <Lbl>Subject *</Lbl>
+          <Inp
+            value={subject}
+            onChange={e => setSubject(e.target.value)}
+            placeholder="[MONTH YEAR] Patch Tuesday Security Updates"
+          />
+        </div>
+
+        <div style={{ marginBottom: 16 }}>
+          <Lbl>Message Body *</Lbl>
+          <Textarea
+            value={body}
+            onChange={e => setBody(e.target.value)}
+            rows={20}
+            style={{ fontFamily: T.mono, fontSize: 12, lineHeight: 1.75 }}
+          />
+        </div>
+
+        <div>
+          <Lbl>PDF Attachment (optional)</Lbl>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <label style={{
+              display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer',
+              background: T.surface, border: `1px solid ${T.border}`, borderRadius: 6,
+              padding: '7px 14px', fontFamily: T.head, fontSize: 13, color: T.subtle,
+              transition: 'border-color .12s',
+            }}>
+              <input type="file" accept=".pdf,application/pdf" onChange={handlePdf} style={{ display: 'none' }} />
+              📎 Choose PDF…
+            </label>
+
+            {pdfFile ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontFamily: T.mono, fontSize: 12, color: T.green }}>
+                  ✓ {pdfFile.name} ({Math.round(pdfFile.size / 1024)} KB)
+                </span>
+                <Btn sm variant="danger" onClick={() => setPdfFile(null)}>✕ Remove</Btn>
+              </div>
+            ) : (
+              <span style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>No file chosen</span>
+            )}
+          </div>
+          <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginTop: 6 }}>
+            PDF only · max 3 MB (Microsoft Graph inline attachment limit — larger files will be rejected)
+          </div>
+        </div>
+      </Card>
+
+      {/* ── Client selection ── */}
+      <Card style={{ marginBottom: 18 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+          <div style={{ fontFamily: T.head, fontSize: 13, color: T.text, fontWeight: 700 }}>
+            Select Recipients
+            {selectedIds.size > 0 && (
+              <span style={{ fontFamily: T.mono, fontSize: 11, color: T.blue, marginLeft: 10 }}>
+                {selectedIds.size} selected
+              </span>
+            )}
+          </div>
+          <Btn sm onClick={toggleAll}>
+            {allSelected ? 'Deselect All' : `Select All (${(clients || []).length})`}
+          </Btn>
+        </div>
+
+        {clientsLoading ? (
+          <LoadingPage message="Loading clients…" />
+        ) : !(clients || []).length ? (
+          <Empty icon="◈" message="No clients found. Add clients first." />
+        ) : (
+          <div style={{ maxHeight: 300, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 5, paddingRight: 4 }}>
+            {(clients || []).map(c => {
+              const checked = selectedIds.has(c.id);
+              return (
+                <div
+                  key={c.id}
+                  onClick={() => toggleClient(c.id)}
+                  style={{
+                    display: 'flex', alignItems: 'center', gap: 12,
+                    padding: '9px 12px', borderRadius: 7, cursor: 'pointer',
+                    border: `1px solid ${checked ? T.blue + '66' : T.border}`,
+                    background: checked ? T.blue + '12' : T.surface,
+                    transition: 'all .1s',
+                  }}
+                >
+                  <div style={{
+                    width: 16, height: 16, borderRadius: 4, flexShrink: 0,
+                    border: `2px solid ${checked ? T.blue : T.muted + '88'}`,
+                    background: checked ? T.blue : 'transparent',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    transition: 'all .1s',
+                  }}>
+                    {checked && <span style={{ color: '#fff', fontSize: 9, fontWeight: 800, lineHeight: 1 }}>✓</span>}
+                  </div>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontFamily: T.head, fontSize: 13, color: T.text, fontWeight: checked ? 600 : 400 }}>
+                      {c.name}
+                      {c.company && <span style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginLeft: 8 }}>{c.company}</span>}
+                    </div>
+                    <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      TO: {c.email}
+                      {c.email_cc && <span style={{ marginLeft: 10 }}>CC: {c.email_cc}</span>}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Card>
+
+      {/* ── Action buttons ── */}
+      <div style={{ display: 'flex', gap: 10, marginBottom: 24, flexWrap: 'wrap', alignItems: 'center' }}>
+        <Btn variant="teal" loading={testSending} onClick={() => doSend(true)}>
+          Send test to dinakaran@mitesp.com
+        </Btn>
+        <Btn
+          variant="primary"
+          loading={sending}
+          disabled={selectedIds.size === 0}
+          onClick={() => setShowConfirm(true)}
+        >
+          Send to {selectedIds.size || 0} selected client{selectedIds.size !== 1 ? 's' : ''} →
+        </Btn>
+        {selectedIds.size === 0 && (
+          <span style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>
+            Select at least one client to enable bulk send
+          </span>
+        )}
+      </div>
+
+      {/* ── Confirmation modal ── */}
+      {showConfirm && (
+        <Modal title={`Confirm: send to ${selectedClients.length} client${selectedClients.length !== 1 ? 's' : ''}`} onClose={() => setShowConfirm(false)} width={580}>
+          <div style={{ fontFamily: T.mono, fontSize: 12, color: T.muted, marginBottom: 4 }}>
+            Subject: <span style={{ color: T.text }}>{subject}</span>
+          </div>
+          {!pdfFile && (
+            <div style={{ fontFamily: T.mono, fontSize: 11, color: T.orange, marginBottom: 12, marginTop: 8 }}>
+              ⚠ No PDF attached — this will send the text body only.
+            </div>
+          )}
+          {pdfFile && (
+            <div style={{ fontFamily: T.mono, fontSize: 11, color: T.green, marginBottom: 12, marginTop: 8 }}>
+              📎 Attachment: {pdfFile.name} ({Math.round(pdfFile.size / 1024)} KB)
+            </div>
+          )}
+          <div style={{ fontFamily: T.head, fontSize: 12, color: T.muted, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 8 }}>
+            Recipients
+          </div>
+          <div style={{ maxHeight: 320, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 22 }}>
+            {selectedClients.map(c => (
+              <div key={c.id} style={{
+                padding: '9px 12px', borderRadius: 7,
+                background: T.surface, border: `1px solid ${T.border}`,
+              }}>
+                <div style={{ fontFamily: T.head, fontSize: 13, color: T.text, fontWeight: 600 }}>{c.name}</div>
+                <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginTop: 3 }}>
+                  TO: {c.email}
+                  {c.email_cc && <span style={{ marginLeft: 10 }}>CC: {c.email_cc}</span>}
+                </div>
+              </div>
+            ))}
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <Btn variant="primary" loading={sending} onClick={() => doSend(false)}>
+              Send now
+            </Btn>
+            <Btn variant="ghost" onClick={() => setShowConfirm(false)}>Cancel</Btn>
+          </div>
+        </Modal>
+      )}
+
+      {/* ── Per-client results ── */}
+      {results && (
+        <Card style={{ marginBottom: 18, borderColor: results.ok ? T.green + '55' : T.orange + '55' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+            <div style={{ fontFamily: T.head, fontSize: 14, color: T.text, fontWeight: 700 }}>
+              {results.test
+                ? 'Test Send Result'
+                : `Send Results — ${results.sent} sent · ${results.failed} failed`}
+            </div>
+            <Btn sm onClick={() => setResults(null)}>✕ Dismiss</Btn>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+            {(results.results || []).map((r, i) => (
+              <div key={i} style={{
+                display: 'flex', alignItems: 'flex-start', gap: 12, padding: '9px 12px', borderRadius: 6,
+                background: T.surface,
+                border: `1px solid ${r.success ? T.green + '44' : T.red + '44'}`,
+              }}>
+                <span style={{ color: r.success ? T.green : T.red, fontSize: 15, flexShrink: 0, marginTop: 1 }}>
+                  {r.success ? '✓' : '✗'}
+                </span>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontFamily: T.head, fontSize: 13, color: r.success ? T.green : T.red, fontWeight: 600 }}>
+                    {r.client_name}
+                  </div>
+                  <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginTop: 2 }}>
+                    {r.email}
+                  </div>
+                  {r.error && (
+                    <div style={{ fontFamily: T.mono, fontSize: 10, color: T.red, marginTop: 4, wordBreak: 'break-word' }}>
+                      {r.error}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {/* ── Send history ── */}
+      <Card>
+        <div
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', marginBottom: showHistory ? 14 : 0 }}
+          onClick={() => setShowHistory(v => !v)}
+        >
+          <div style={{ fontFamily: T.head, fontSize: 13, color: T.text, fontWeight: 700 }}>
+            Send History
+            {historyData && historyData.length > 0 && (
+              <span style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginLeft: 8 }}>
+                ({historyData.length} entries)
+              </span>
+            )}
+          </div>
+          <span style={{ fontFamily: T.mono, fontSize: 11, color: T.muted }}>{showHistory ? '▲ hide' : '▼ show'}</span>
+        </div>
+
+        {showHistory && (
+          historyData && historyData.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              {historyData.map(r => (
+                <div key={r.id} style={{
+                  display: 'flex', alignItems: 'center', gap: 10, padding: '7px 10px',
+                  borderRadius: 6, background: T.surface,
+                  border: `1px solid ${r.success ? T.green + '22' : T.red + '22'}`,
+                }}>
+                  <span style={{ color: r.success ? T.green : T.red, fontSize: 13, flexShrink: 0 }}>
+                    {r.success ? '✓' : '✗'}
+                  </span>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontFamily: T.head, fontSize: 12, color: T.text, display: 'flex', alignItems: 'center', gap: 6 }}>
+                      {r.client_name}
+                      {r.is_test && (
+                        <span style={{ fontFamily: T.mono, fontSize: 9, color: T.muted, background: T.border, borderRadius: 3, padding: '1px 5px' }}>
+                          TEST
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, marginTop: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {r.subject}
+                    </div>
+                  </div>
+                  <div style={{ fontFamily: T.mono, fontSize: 10, color: T.muted, flexShrink: 0, textAlign: 'right' }}>
+                    <div>{fmt(r.sent_at)}</div>
+                    <div style={{ marginTop: 2 }}>{r.triggered_by}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <Empty icon="📭" message="No sends yet." />
+          )
+        )}
+      </Card>
     </div>
   );
 }

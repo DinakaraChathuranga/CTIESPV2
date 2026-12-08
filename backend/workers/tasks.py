@@ -64,6 +64,7 @@ async def _run_feed_poll(source: str, poll_fn):
     batch_label = f"{source.upper()} {datetime.utcnow().strftime('%Y-%m-%d %H:%M')} UTC"
 
     auto_alert_ids = []
+    borderline_cve_ids = []
     async with AsyncSessionLocal() as db:
         try:
             # Get last successful poll time for this source
@@ -100,21 +101,22 @@ async def _run_feed_poll(source: str, poll_fn):
 
                 # Collect high-confidence alerts for auto-pipeline
                 if new_alerts_total > 0:
-                    from datetime import timedelta
                     from models.db_models import Alert
-                    cutoff = datetime.utcnow() - timedelta(seconds=60)
                     hc = await db.execute(
                         select(Alert)
                         .where(
+                            Alert.batch_id == batch_id,
                             Alert.match_score >= 0.95,
                             Alert.status == "pending",
-                            Alert.created_at >= cutoff,
                         )
                         .limit(100)
                     )
                     auto_alert_ids = [str(a.id) for a in hc.scalars().all()]
                     if auto_alert_ids:
                         logger.info(f"[{source}] {len(auto_alert_ids)} alerts queued for auto-pipeline")
+
+                # Collect CVE IDs for borderline AI matching
+                borderline_cve_ids = [str(c.id) for c in recent_cves]
 
         except Exception as e:
             error_msg = str(e)
@@ -123,6 +125,14 @@ async def _run_feed_poll(source: str, poll_fn):
     # Trigger auto-pipeline outside db session
     for aid in auto_alert_ids:
         auto_process_alert_task.delay(aid)
+
+    # Trigger AI borderline matching for each new CVE. Off by default: until
+    # the queue fix this task was never consumed (it went to the unused
+    # "celery" queue), and it makes up to AI_ASSET_MATCH_CAP gpt-4o calls per
+    # CVE. The 3-hourly batched AI screening covers the same need more cheaply.
+    if settings.AI_BORDERLINE_ENABLED:
+        for cve_id in borderline_cve_ids:
+            ai_borderline_match_task.delay(cve_id)
 
     duration = time.time() - start
     await _write_poll_log(source, new_cves_total, new_alerts_total, duration, error_msg)
@@ -283,6 +293,7 @@ def generate_report_task(self, alert_id: str):
                 if report_to_send.client and (report_to_send.client.email or "").strip():
                     _send_report_email(report_to_send)
                     report_to_send.status = "sent"
+                    report_to_send.sent_at = datetime.utcnow()
                     await db.commit()
                     logger.info(f"[Report] Auto-sent: {alert_number} -> {report_to_send.client.email}")
                 else:
@@ -309,6 +320,124 @@ def rematch_all_cves_task():
             result = await rematch_all_cves(db)
         return result
     return _run(_rematch())
+
+# ─── AI borderline matching ───────────────────────────────────────────────────
+
+@app.task(name="workers.tasks.ai_borderline_match_task", bind=True, max_retries=0,
+          time_limit=600, soft_time_limit=570)
+def ai_borderline_match_task(self, cve_db_id: str):
+    """
+    For a single CVE: collect borderline candidates (0.60 ≤ sim < threshold),
+    call the Azure AI verifier, and create pending alerts for MATCHED pairs.
+
+    The alert is created with ai_verdict pre-populated so the analyst can approve
+    immediately after reviewing it (no separate AI Verify step needed).
+    """
+    async def _borderline():
+        from core.database import AsyncSessionLocal
+        from models.db_models import CVE, Alert
+        from services.matching.engine import collect_borderline_candidates
+        from services.matching.verifier import verify_cve_asset_match
+        from sqlalchemy import select
+        from sqlalchemy.exc import IntegrityError
+
+        async with AsyncSessionLocal() as db:
+            cve_result = await db.execute(select(CVE).where(CVE.id == cve_db_id))
+            cve = cve_result.scalar_one_or_none()
+            if not cve:
+                logger.warning("[AIBorderline] CVE %s not found", cve_db_id)
+                return {"matched": 0, "checked": 0}
+
+            candidates = await collect_borderline_candidates(cve, db, lower_bound=0.60)
+            cap = settings.AI_ASSET_MATCH_CAP
+            candidates = candidates[:cap]
+
+            if not candidates:
+                return {"cve": cve.cve_ids, "matched": 0, "checked": 0}
+
+            logger.info(
+                "[AIBorderline] CVE %s — %d candidates (cap=%d)",
+                cve.cve_ids, len(candidates), cap,
+            )
+
+            matched = 0
+            checked = 0
+            now = datetime.utcnow()
+
+            for cand in candidates:
+                checked += 1
+                verif = await verify_cve_asset_match(
+                    cve_id=cve.cve_ids,
+                    title=cve.title or "",
+                    description=cve.description or "",
+                    affected_products=cve.affected_products or [],
+                    cpe_strings=cve.cpe_strings or [],
+                    vuln_type=cve.vuln_type or "",
+                    asset_name=cand["asset_name"],
+                    client_name=cand["client_name"],
+                    match_method="ai_asset_match",
+                    match_score=cand["raw_sim"],
+                )
+
+                verdict = (verif.get("verdict") or "").upper()
+                logger.debug(
+                    "[AIBorderline] %s vs %s / %s → %s",
+                    cve.cve_ids, cand["client_name"], cand["asset_name"], verdict,
+                )
+
+                if verdict != "MATCHED":
+                    continue
+
+                confidence = verif.get("confidence") or 0.0
+                alert = Alert(
+                    cve_id=cve.id,
+                    client_id=cand["client_id"],
+                    status="pending",
+                    match_method="ai_asset_match",
+                    match_score=cand["effective_score"],
+                    raw_match_score=cand["raw_sim"],
+                    boosted_match_score=cand["effective_score"],
+                    match_decision="ai_borderline_match",
+                    match_reason=(
+                        f"Borderline semantic similarity ({cand['raw_sim']:.3f}) confirmed by "
+                        f"AI verifier (confidence {confidence:.0%})."
+                    ),
+                    matched_assets=[cand["asset_name"]],
+                    matched_cpes=[],
+                    ai_verdict=verdict,
+                    ai_confidence=confidence,
+                    ai_reason=verif.get("reason"),
+                    ai_recommended_action=verif.get("recommended_action"),
+                    ai_verified_at=now,
+                    ai_verified_by="ai-asset-match",
+                    ai_model=settings.AZURE_OPENAI_DEPLOYMENT,
+                )
+                try:
+                    async with db.begin_nested():
+                        db.add(alert)
+                        await db.flush()
+                    matched += 1
+                    logger.info(
+                        "[AIBorderline] MATCHED alert created: %s → %s / %s (sim=%.3f)",
+                        cve.cve_ids, cand["client_name"], cand["asset_name"], cand["raw_sim"],
+                    )
+                except IntegrityError:
+                    logger.debug(
+                        "[AIBorderline] Duplicate skipped: %s / %s",
+                        cand["client_name"], cand["asset_name"],
+                    )
+
+            if matched:
+                await db.commit()
+
+            logger.info(
+                "[AIBorderline] Done: CVE=%s checked=%d matched=%d",
+                cve.cve_ids, checked, matched,
+            )
+            return {"cve": cve.cve_ids, "checked": checked, "matched": matched}
+
+    return _run(_borderline())
+
 
 # ─── Asset embedding ──────────────────────────────────────────────────────────
 
@@ -405,7 +534,13 @@ def auto_process_alert_task(self, alert_id: str):
 
             ms_product = _ms_product_match(cve)
             hold_reason = None
-            if _is_windows_cve(cve):
+            from services.matching.exclusions import load_exclusions
+            _excl = await load_exclusions(db)
+            _excl_hit = _excl.cve_hit(cve) or next(
+                (k for k in map(_excl.asset_hit, alert.matched_assets or []) if k), None)
+            if _excl_hit:
+                hold_reason = f"Excluded keyword '{_excl_hit}'"
+            elif _is_windows_cve(cve):
                 hold_reason = "Windows-related"
             elif ms_product:
                 hold_reason = f"Microsoft {ms_product}"
@@ -437,6 +572,15 @@ def auto_process_alert_task(self, alert_id: str):
             verdict = (verif.get("verdict") or "").upper()
             logger.info(f"[AutoPipeline] AI verdict: {verdict} for {alert_id}")
 
+            # An API failure (quota, outage, bad key) is not a verdict: leave the
+            # alert pending for an analyst instead of auto-rejecting it.
+            if verif.get("error") or verdict == "ERROR":
+                marker = f"[Auto-pipeline] AI verification failed, left pending: {verif.get('reason') or verif.get('error')}"
+                alert.notes = (alert.notes + "\n" if alert.notes else "") + marker[:500]
+                await db.commit()
+                logger.warning(f"[AutoPipeline] Verification error for {alert_id}; alert left pending")
+                return
+
             for field, value in {
                 "ai_verdict": verdict,
                 "ai_confidence": verif.get("confidence"),
@@ -449,7 +593,7 @@ def auto_process_alert_task(self, alert_id: str):
                 if hasattr(alert, field):
                     setattr(alert, field, value)
 
-            if verdict not in ["APPROVE", "APPROVED", "MATCH", "MATCHED"]:
+            if verdict not in ("APPROVED", "MATCHED"):
                 alert.status = "rejected"
                 await db.commit()
                 logger.info(f"[AutoPipeline] Alert {alert_id} not approved, stopping")
@@ -508,6 +652,7 @@ def auto_process_alert_task(self, alert_id: str):
                 try:
                     _send_report_email(report_obj)
                     report_obj.status = "sent"
+                    report_obj.sent_at = datetime.utcnow()
                     await db.commit()
                     logger.info(f"[AutoPipeline] Email sent: {alert_number} → {client.email}")
                 except Exception as e:
@@ -516,3 +661,78 @@ def auto_process_alert_task(self, alert_id: str):
                 logger.warning(f"[AutoPipeline] No email for {client.name}, saved as draft")
 
     return _run(_auto())
+
+
+# ─── Custom report scheduler ──────────────────────────────────────────────────
+
+@app.task(name="workers.tasks.dispatch_report_schedules_task", time_limit=900, soft_time_limit=840)
+def dispatch_report_schedules_task():
+    """Send every report schedule whose next run time has passed."""
+    async def _dispatch():
+        from core.database import AsyncSessionLocal
+        from services.reporting.scheduler import dispatch_due
+        async with AsyncSessionLocal() as db:
+            sent = await dispatch_due(db)
+        if sent:
+            logger.info(f"[ReportScheduler] Dispatched {sent} schedule(s)")
+        return {"dispatched": sent}
+    return _run(_dispatch())
+
+
+# ─── Scheduled AI screening of new CVEs ───────────────────────────────────────
+
+AI_SCREEN_LOCK = "cti:ai_screen:lock"
+
+
+@app.task(name="workers.tasks.ai_screen_cves_task", time_limit=3 * 3600, soft_time_limit=3 * 3600 - 120)
+def ai_screen_cves_task(force: bool = False):
+    """Send newly ingested, not-yet-screened CVEs to a cheap model to check them against client assets."""
+    if not settings.AI_SCREEN_ENABLED and not force:
+        logger.info("[AIScreen] Disabled (AI_SCREEN_ENABLED=false)")
+        return {"skipped": "disabled"}
+
+    lock = None
+    try:
+        import redis as _redis
+        lock = _redis.from_url(settings.REDIS_URL).lock(AI_SCREEN_LOCK, timeout=3 * 3600, blocking=False)
+        if not lock.acquire(blocking=False):
+            logger.info("[AIScreen] Another run is in progress; skipping")
+            return {"skipped": "locked"}
+    except Exception as e:  # Redis trouble should not stop screening
+        logger.warning(f"[AIScreen] Could not take lock: {e}")
+        lock = None
+
+    async def _screen():
+        from core.database import AsyncSessionLocal
+        from services.matching.ai_screen import screen_new_cves
+
+        start = time.time()
+        error = None
+        stats = {}
+        try:
+            async with AsyncSessionLocal() as db:
+                stats = await screen_new_cves(db)
+        except Exception as e:
+            error = str(e)
+            logger.error(f"[AIScreen] Run failed: {e}", exc_info=True)
+        if error is None and stats.get("cves", 0) and stats.get("screened", 0) == 0:
+            error = f"All {stats['failed']} CVE(s) failed screening; check OpenAI key/model"
+        await _write_poll_log("ai_screen", stats.get("screened", 0), stats.get("alerts_created", 0),
+                              time.time() - start, error)
+        if error:
+            try:
+                from services.notifications import send_admin_alert
+                async with AsyncSessionLocal() as db:
+                    await send_admin_alert(db, "openai", "Scheduled AI CVE screening failed", error)
+            except Exception:
+                pass
+        return stats
+
+    try:
+        return _run(_screen())
+    finally:
+        if lock is not None:
+            try:
+                lock.release()
+            except Exception:
+                pass

@@ -178,6 +178,9 @@ class CVEOut(BaseModel):
     source: str
     published_at: Optional[datetime]
     date_added: datetime
+    ai_screened_at: Optional[datetime] = None
+    ai_screen_model: Optional[str] = None
+    ai_screen_result: Optional[dict] = None
 
     class Config:
         from_attributes = True
@@ -212,11 +215,25 @@ class AlertOut(BaseModel):
     restored_at: Optional[datetime]
     batch_id: Optional[str] = None
     batch_label: Optional[str] = None
+    overridden_by:   Optional[str]      = None
+    overridden_at:   Optional[datetime] = None
+    override_reason: Optional[str]      = None
     cve: Optional[CVEOut] = None
     client: Optional[ClientOut] = None
 
     class Config:
         from_attributes = True
+
+
+class AlertOverrideApprove(BaseModel):
+    override_reason: str
+
+    @field_validator("override_reason")
+    @classmethod
+    def non_empty(cls, v):
+        if not v or not v.strip():
+            raise ValueError("override_reason must not be empty")
+        return v.strip()
 
 
 class AlertAction(BaseModel):
@@ -326,6 +343,31 @@ class NotificationRecipientUpdate(BaseModel):
 class NotificationRecipientOut(NotificationRecipientBase):
     id: str
     created_at: datetime
+    class Config:
+        from_attributes = True
+
+
+# ─── CVE Rematch ──────────────────────────────────────────────────────────────
+
+class CVERematchRequest(BaseModel):
+    client_id:  Optional[str]       = None   # kept for backward-compat (single-client callers)
+    client_ids: Optional[List[str]] = None   # multi-client list; takes priority when present
+    asset_names: Optional[List[str]] = None
+
+
+class CVERematchLogOut(BaseModel):
+    id: str
+    cve_id: str
+    triggered_by: str
+    triggered_at: datetime
+    client_id: Optional[str] = None
+    client_name: Optional[str] = None
+    asset_names: Optional[List[str]] = None
+    match_mode: str
+    alerts_created: int
+    alerts_skipped: int
+    result_summary: Optional[Any] = None
+
     class Config:
         from_attributes = True
 

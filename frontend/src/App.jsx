@@ -3,7 +3,9 @@ import { useState, useEffect, useCallback } from 'react';
 import Sidebar from './Sidebar.jsx';
 import Login from './Login.jsx';
 import { T, useToast } from './ui.jsx';
-import { Dashboard, Clients, Feed, Alerts, Reports, SampleReports, Users, Notifications } from './views.jsx';
+import { Dashboard, Clients, Feed, Alerts, Reports, SampleReports, Users, Notifications, PatchTuesday } from './views.jsx';
+import { ReportScheduler } from './ReportScheduler.jsx';
+import { MatchExclusions } from './MatchExclusions.jsx';
 import { systemAPI, alertsAPI, authAPI } from './api.js';
 
 export default function App() {
@@ -79,8 +81,11 @@ export default function App() {
     alerts:    <Alerts toast={toast} onCountChange={handleCountChange} user={user} />,
     reports:   <Reports toast={toast} user={user} />,
     samples:   <SampleReports toast={toast} isAdmin={isAdmin} />,
-    users:     isAdmin ? <Users toast={toast} user={user} /> : null,
+    schedules:     <ReportScheduler toast={toast} isAdmin={isAdmin} />,
+    exclusions:    <MatchExclusions toast={toast} isAdmin={isAdmin} />,
+    users:         isAdmin ? <Users toast={toast} user={user} /> : null,
     notifications: isAdmin ? <Notifications toast={toast} /> : null,
+    patch_tuesday: isAdmin ? <PatchTuesday toast={toast} /> : null,
   };
 
   return (

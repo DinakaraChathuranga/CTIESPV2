@@ -1,9 +1,12 @@
 # api/routes.py
 import asyncio
+import copy
 import csv
 import io
 import logging
 import os
+import re
+import secrets
 import smtplib
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
@@ -13,7 +16,7 @@ from typing import Optional, List
 
 import httpx
 import redis
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, UploadFile, File
+from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Query, UploadFile, File
 from fastapi.responses import FileResponse
 from sqlalchemy import case, desc, func, select, cast, String, or_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,6 +29,7 @@ from models import schemas as S
 from services.ingestion.normalizer import NormalizedCVE, upsert_cves
 from services.reporting.rag_store import add_sample_report
 from workers.tasks import (
+    ai_screen_cves_task,
     embed_assets_task,
     generate_report_task,
     poll_cisa_task,
@@ -56,6 +60,21 @@ def _append_note(existing: Optional[str], new_note: str) -> str:
 
 def _get_optional_attr(obj, attr: str, default=None):
     return getattr(obj, attr, default)
+
+
+# Verdicts that count as a passed AI verification. Compare exactly: a substring
+# test ("MATCH" in verdict) also accepted NOT_MATCHED and let rejected matches
+# through the approval guardrail.
+_PASSING_VERDICTS = {"MATCHED", "APPROVED"}
+
+
+def _verdict_passes(verdict: Optional[str]) -> bool:
+    return (verdict or "").strip().upper() in _PASSING_VERDICTS
+
+
+# Alerts created by an AI asset check carry the AI confidence as match_score,
+# so the 95% similarity gate doesn't apply to them.
+_SCORE_GATE_EXEMPT = {"ai_asset_match", "ai_screen"}
 
 
 _SEV_RANK = case(
@@ -166,8 +185,41 @@ async def delete_client(
     if not client:
         raise HTTPException(404, "Client not found")
 
+    # Collect generated report files first so they can be removed from disk
+    # once the DB rows are gone (alerts/reports cascade at the DB level).
+    report_paths = (await db.execute(
+        select(M.Report.pdf_path).where(M.Report.client_id == client_id)
+    )).scalars().all()
+
+    client_name = client.name
     await db.delete(client)
     await db.commit()
+
+    removed = _remove_report_files(report_paths)
+    logger.info(
+        "[Clients] Deleted client %s (%s) with its assets, alerts and reports; %d report file(s) removed",
+        client_name, client_id, removed,
+    )
+
+
+def _remove_report_files(paths) -> int:
+    """Delete generated report files, only if they live inside REPORT_OUTPUT_DIR."""
+    base = os.path.realpath(settings.REPORT_OUTPUT_DIR)
+    removed = 0
+    for path in paths or []:
+        if not path:
+            continue
+        real = os.path.realpath(path)
+        if not real.startswith(base + os.sep):
+            continue
+        try:
+            os.remove(real)
+            removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning("Could not remove report file %s: %s", real, e)
+    return removed
 
 
 @clients_router.put("/{client_id}/assets", response_model=S.ClientOut)
@@ -241,6 +293,88 @@ async def _embed_assets_bg(assets: List[M.ClientAsset]):
         logger.error("Background asset embedding failed: %s", e, exc_info=True)
 
 
+_HEADER_ASSET = {"asset", "assets", "asset name", "asset_name", "assetname", "name", "product",
+                 "products", "product name", "product_name", "software", "hardware", "item"}
+_HEADER_CPE = {"cpe", "cpe string", "cpe_string", "cpe23", "cpe 2.3"}
+
+
+def _split_items(cell: str) -> list[str]:
+    """Split 'A, B (x, y), C' on commas/semicolons that are outside brackets."""
+    items, buf, depth = [], [], 0
+    for ch in cell:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        if ch in ",;\n" and depth == 0:
+            items.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    items.append("".join(buf))
+    return [" ".join(i.split()).strip(" \"'") for i in items if i.strip(" \"'\t\r\n")]
+
+
+def parse_asset_csv(raw: bytes) -> list[dict]:
+    """
+    Parse an asset CSV in any of the common layouts:
+      * a header row with an asset/name/product column (and optional cpe column);
+      * one asset per line, optionally followed by a CPE;
+      * assets as a comma-separated list on one line or in one cell
+        (commas inside brackets, e.g. "ATM (Wincor, Diebold)", are kept);
+      * a grid with several assets per row.
+    Strips a UTF-8 BOM (Excel) and de-duplicates case-insensitively.
+    """
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1", errors="replace")
+    text = text.lstrip("\ufeff")
+    if not text.strip():
+        raise HTTPException(400, "Empty CSV file")
+    try:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t")
+    except csv.Error:
+        dialect = csv.excel
+    table = [r for r in csv.reader(io.StringIO(text), dialect) if any(c.strip() for c in r)]
+    if not table:
+        raise HTTPException(400, "Empty CSV file")
+
+    out: list[dict] = []
+    head = [c.strip().lower() for c in table[0]]
+    asset_idx = next((i for i, h in enumerate(head) if h in _HEADER_ASSET), None)
+    if asset_idx is None:  # e.g. "Asset Name (required)"
+        asset_idx = next((i for i, h in enumerate(head) if re.search(r"\basset", h) and len(h) <= 40), None)
+    cpe_idx = next((i for i, h in enumerate(head) if h in _HEADER_CPE), None)
+
+    if asset_idx is not None:
+        for r in table[1:]:
+            cell = r[asset_idx] if asset_idx < len(r) else ""
+            cpe = (r[cpe_idx].strip() or None) if cpe_idx is not None and cpe_idx < len(r) else None
+            names = _split_items(cell)
+            for n in names:
+                out.append({"asset_name": n, "cpe_string": cpe if len(names) == 1 else None})
+    else:
+        for r in table:
+            cells = [c for c in r if c.strip()]
+            if len(cells) == 2 and cells[1].strip().lower().startswith("cpe:"):
+                out.append({"asset_name": " ".join(cells[0].split()), "cpe_string": cells[1].strip()})
+                continue
+            for c in cells:
+                for n in _split_items(c):
+                    if n.lower().startswith("cpe:"):
+                        continue
+                    out.append({"asset_name": n, "cpe_string": None})
+
+    seen, rows = set(), []
+    for row in out:
+        name = row["asset_name"][:512]
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            rows.append({**row, "asset_name": name})
+    return rows
+
+
 @clients_router.post("/{client_id}/assets/import-csv", response_model=S.CsvImportResult)
 async def import_assets_csv(
     client_id: str,
@@ -262,56 +396,12 @@ async def import_assets_csv(
         raise HTTPException(404, "Client not found")
 
     raw = await file.read()
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        text = raw.decode("latin-1", errors="replace")
-
-    lines = [l.strip() for l in text.splitlines() if l.strip()]
-    if not lines:
-        raise HTTPException(400, "Empty CSV file")
-
-    # Detect whether the first line is a header
-    first_lower = lines[0].lower()
-    has_header = any(kw in first_lower for kw in ("asset", "name", "product", "cpe"))
-
-    rows: list[dict] = []
-
-    if has_header:
-        reader = csv.DictReader(io.StringIO(text))
-        fn_map = {f: f.lower().strip() for f in (reader.fieldnames or [])}
-        asset_key = next(
-            (k for k, v in fn_map.items() if any(w in v for w in ("asset", "name", "product"))),
-            None,
-        )
-        cpe_key = next((k for k, v in fn_map.items() if "cpe" in v), None)
-
-        if not asset_key:
-            raise HTTPException(
-                400,
-                "Could not find an asset name column. "
-                "Expected a header containing 'asset', 'name', or 'product'.",
-            )
-
-        for row in reader:
-            name = (row.get(asset_key) or "").strip()
-            if name:
-                rows.append({
-                    "asset_name": name,
-                    "cpe_string": (row.get(cpe_key) or "").strip() or None if cpe_key else None,
-                })
-    else:
-        for line in lines:
-            parts = next(csv.reader([line]))
-            name = parts[0].strip() if parts else ""
-            cpe = parts[1].strip() if len(parts) > 1 else None
-            if name:
-                rows.append({"asset_name": name, "cpe_string": cpe or None})
+    rows = parse_asset_csv(raw)
 
     if not rows:
         raise HTTPException(400, "No valid asset names found in CSV.")
 
-    existing_names = {a.asset_name.lower() for a in (client.assets or [])} if mode == "merge" else set()
+    existing_names = {a.asset_name.strip().lower() for a in (client.assets or [])} if mode == "merge" else set()
 
     if mode == "replace":
         for asset in list(client.assets or []):
@@ -321,9 +411,11 @@ async def import_assets_csv(
     skipped = 0
 
     for row in rows:
-        if mode == "merge" and row["asset_name"].lower() in existing_names:
+        key = row["asset_name"].lower()
+        if key in existing_names:          # already on the client, or repeated in the file
             skipped += 1
             continue
+        existing_names.add(key)
         asset = M.ClientAsset(
             client_id=client_id,
             asset_name=row["asset_name"],
@@ -535,6 +627,183 @@ async def ingest_cve_manual(
     }
 
 
+@cves_router.post("/{cve_id}/rematch", response_model=dict)
+async def rematch_cve(
+    cve_id: str,
+    body: S.CVERematchRequest,
+    current_user: M.User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Manually trigger CVE-to-asset matching for a CVE that already exists in the database.
+
+    Direct mode (client_id provided):
+    - Creates an alert for the specified client and optional asset list.
+    - Skips silently if an alert already exists for that client.
+
+    Full engine mode (no client_id):
+    - Runs the semantic/CPE matching engine against all client assets.
+    - Skips clients that already have an alert for this CVE.
+
+    An audit record is written to cve_rematch_logs regardless of outcome.
+    """
+    cve = await db.get(M.CVE, cve_id)
+    if not cve:
+        raise HTTPException(404, "CVE not found")
+
+    alerts_created = 0
+    alerts_skipped = 0
+    match_summaries: list = []
+    per_client_results: list = []
+    client_name = None
+    match_mode = "full_engine"
+
+    if body.client_ids or body.client_id:
+        match_mode = "direct"
+        # multi-list takes priority; single client_id becomes a list-of-one (backward-compat)
+        ids_to_process = body.client_ids or ([body.client_id] if body.client_id else [])
+        per_client_results: list = []
+        asset_list = [a.strip() for a in (body.asset_names or []) if a.strip()]
+
+        for cid in ids_to_process:
+            try:
+                client = await db.get(M.Client, cid)
+                if not client:
+                    per_client_results.append({
+                        "client_id": cid, "client_name": None,
+                        "result": "failed", "reason": "Client not found",
+                    })
+                    alerts_skipped += 1
+                    continue
+
+                existing = await db.execute(
+                    select(M.Alert).where(
+                        M.Alert.cve_id == cve.id,
+                        M.Alert.client_id == client.id,
+                    )
+                )
+                if existing.scalar_one_or_none():
+                    per_client_results.append({
+                        "client_id": cid, "client_name": client.name,
+                        "result": "skipped", "reason": "Alert already exists",
+                    })
+                    alerts_skipped += 1
+                    continue
+
+                alert = M.Alert(
+                    cve_id=cve.id,
+                    client_id=client.id,
+                    match_method="manual",
+                    match_score=1.0,
+                    matched_assets=asset_list,
+                    matched_cpes=[],
+                )
+                for field, value in {
+                    "raw_match_score": 1.0,
+                    "boosted_match_score": 1.0,
+                    "match_decision": "manual_confirmed",
+                    "match_reason": "Manually triggered rematch by analyst.",
+                }.items():
+                    if hasattr(alert, field):
+                        setattr(alert, field, value)
+
+                db.add(alert)
+                # flush per-row inside a savepoint so one IntegrityError doesn't abort the batch
+                try:
+                    async with db.begin_nested():
+                        await db.flush()
+                    alerts_created += 1
+                    match_summaries.append({"client_name": client.name, "assets": asset_list})
+                    per_client_results.append({
+                        "client_id": cid, "client_name": client.name,
+                        "result": "created", "reason": None,
+                    })
+                except Exception as flush_err:
+                    per_client_results.append({
+                        "client_id": cid, "client_name": client.name,
+                        "result": "failed", "reason": str(flush_err),
+                    })
+                    alerts_skipped += 1
+
+            except Exception as exc:
+                per_client_results.append({
+                    "client_id": cid, "client_name": cid,
+                    "result": "failed", "reason": str(exc),
+                })
+                alerts_skipped += 1
+
+        if alerts_created:
+            await db.commit()
+
+        # For single-client callers: preserve the original client_name on the log
+        client_name = per_client_results[0]["client_name"] if len(ids_to_process) == 1 else None
+
+        logger.info(
+            "[CVE Rematch] direct: cve=%s clients=%d created=%d skipped=%d by %s",
+            cve.cve_ids, len(ids_to_process), alerts_created, alerts_skipped, current_user.username,
+        )
+    else:
+        from services.matching.alert_factory import create_alerts_for_cve
+
+        alerts_created, match_summaries = await create_alerts_for_cve(cve, db)
+
+        logger.info(
+            "[CVE Rematch] full-engine: cve=%s created=%d by %s",
+            cve.cve_ids, alerts_created, current_user.username,
+        )
+
+    matched_client_names = [
+        item.get("client_name", str(item)) if isinstance(item, dict) else str(item)
+        for item in match_summaries
+    ]
+
+    log = M.CVERematchLog(
+        cve_id=cve.id,
+        triggered_by=current_user.username,
+        client_id=body.client_id if not body.client_ids else None,
+        client_name=client_name,
+        asset_names=body.asset_names,
+        match_mode=match_mode,
+        alerts_created=alerts_created,
+        alerts_skipped=alerts_skipped,
+        result_summary={
+            "matched_clients": matched_client_names,
+            "per_client_results": per_client_results if match_mode == "direct" else [],
+        },
+    )
+    db.add(log)
+    await db.commit()
+
+    return {
+        "cve_id": cve.id,
+        "cve_ids": cve.cve_ids,
+        "match_mode": match_mode,
+        "alerts_created": alerts_created,
+        "alerts_skipped": alerts_skipped,
+        "matched_clients": matched_client_names,
+        "per_client_results": per_client_results if match_mode == "direct" else [],
+    }
+
+
+@cves_router.get("/{cve_id}/rematch-logs", response_model=List[S.CVERematchLogOut])
+async def get_rematch_logs(
+    cve_id: str,
+    _: M.User = Depends(require_reader),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return the audit trail of manual rematch operations for a CVE."""
+    cve = await db.get(M.CVE, cve_id)
+    if not cve:
+        raise HTTPException(404, "CVE not found")
+
+    result = await db.execute(
+        select(M.CVERematchLog)
+        .where(M.CVERematchLog.cve_id == cve_id)
+        .order_by(desc(M.CVERematchLog.triggered_at))
+    )
+    return result.scalars().all()
+
+
 @cves_router.get("/{cve_id}", response_model=S.CVEOut)
 async def get_cve(
     cve_id: str,
@@ -557,8 +826,13 @@ async def delete_cve(
     if not cve:
         raise HTTPException(404, "CVE not found")
 
+    report_paths = (await db.execute(
+        select(M.Report.pdf_path).where(M.Report.cve_id == cve_id)
+    )).scalars().all()
+
     await db.delete(cve)
     await db.commit()
+    _remove_report_files(report_paths)
 
 
 @cves_router.post("/poll/{source}")
@@ -888,7 +1162,7 @@ async def list_alert_batches(
             M.Alert.batch_label,
             func.count(M.Alert.id).label("total"),
             func.sum(
-                func.cast(M.Alert.status == "pending", M.Alert.match_score.type)
+                case((M.Alert.status == "pending", 1), else_=0)
             ).label("pending_raw"),
             func.min(M.Alert.created_at).label("first_at"),
         )
@@ -985,12 +1259,12 @@ async def bulk_approve_alerts(
             continue
 
         score = _safe_score(alert.match_score)
-        if score < 0.95:
+        is_ai_asset_match = getattr(alert, "match_method", "") in _SCORE_GATE_EXEMPT
+        if score < 0.95 and not is_ai_asset_match:
             skipped.append({"id": alert_id, "reason": f"Score {score * 100:.0f}% < 95%"})
             continue
 
-        verdict = (alert.ai_verdict or "").upper()
-        if "APPROVE" not in verdict and "MATCH" not in verdict:
+        if not _verdict_passes(alert.ai_verdict):
             skipped.append({"id": alert_id, "reason": "AI verification not passed"})
             continue
 
@@ -1134,8 +1408,10 @@ async def bulk_verify_alerts(
     for i, d in enumerate(eligible):
         result = raw[i]
         alert = alert_objects[d["id"]]
-        if "error" in result:
-            results_summary.append({"id": d["id"], "verdict": "ERROR", "reason": result["error"]})
+        # verify_cve_asset_match always returns an "error" key (None on success),
+        # so test its value, not its presence.
+        if result.get("error"):
+            results_summary.append({"id": d["id"], "verdict": "ERROR", "reason": result.get("error")})
             continue
         verdict = result.get("verdict")
         confidence = result.get("confidence")
@@ -1148,6 +1424,7 @@ async def bulk_verify_alerts(
             "ai_recommended_action": recommended_action,
             "ai_verified_at": now,
             "ai_verified_by": current_user.username,
+            "ai_model": settings.OPENAI_MODEL,
         }.items():
             if hasattr(alert, field):
                 setattr(alert, field, value)
@@ -1205,36 +1482,46 @@ async def action_alert(
         raise HTTPException(404, "Alert not found")
 
     previous_status = alert.status
-
-    alert.status = body.status
-    alert.reviewed_at = datetime.utcnow()
-    alert.reviewed_by = current_user.username
-
-    if body.notes:
-        alert.notes = _append_note(alert.notes, body.notes)
-
-    if body.status == "rejected":
-        alert.declined_at = datetime.utcnow()
-        alert.restored_at = None
-
-    elif body.status == "pending" and previous_status == "rejected":
-        alert.restored_at = datetime.utcnow()
-        alert.declined_at = None
-
-    await db.commit()
-
     task_id = None
 
     if body.status == "approved":
+        # Guardrails checked BEFORE any DB write — a failed approve leaves the alert unchanged.
         score = _safe_score(alert.match_score)
-        if score < 0.95:
-            raise HTTPException(400, f"Cannot approve: match score is {score * 100:.0f}%. Reports require >= 95% match confidence.")
-        verdict = (alert.ai_verdict or "").upper()
-        if "APPROVE" not in verdict and "MATCH" not in verdict:
-            raise HTTPException(400, "Cannot approve: AI verification has not passed. Click 'AI Verify' first and ensure the verdict is MATCHED.")
+        is_ai_asset_match = alert.match_method in _SCORE_GATE_EXEMPT
+        if score < 0.95 and not is_ai_asset_match:
+            raise HTTPException(400, f"Cannot approve: match score is {score * 100:.0f}%. Reports require >= 95% match confidence. Use Override & Approve with a reason to approve anyway.")
+        if not _verdict_passes(alert.ai_verdict):
+            raise HTTPException(400, "Cannot approve: AI verification has not passed. Click 'AI Verify' first, or use Override & Approve with a reason.")
+
+        # All guards passed — now write and queue.
+        alert.status = "approved"
+        alert.reviewed_at = datetime.utcnow()
+        alert.reviewed_by = current_user.username
+        if body.notes:
+            alert.notes = _append_note(alert.notes, body.notes)
+        await db.commit()
+
         task = generate_report_task.delay(alert_id)
         task_id = task.id
-        logger.info("[API] Report queued alert=%s task=%s score=%.2f verdict=%s", alert_id, task_id, score, verdict)
+        logger.info(
+            "[API] Report queued alert=%s task=%s score=%.2f verdict=%s",
+            alert_id, task_id, _safe_score(alert.match_score), alert.ai_verdict,
+        )
+
+    else:
+        # rejected / pending (restore) — no guardrails, commit immediately.
+        alert.status = body.status
+        alert.reviewed_at = datetime.utcnow()
+        alert.reviewed_by = current_user.username
+        if body.notes:
+            alert.notes = _append_note(alert.notes, body.notes)
+        if body.status == "rejected":
+            alert.declined_at = datetime.utcnow()
+            alert.restored_at = None
+        elif body.status == "pending" and previous_status == "rejected":
+            alert.restored_at = datetime.utcnow()
+            alert.declined_at = None
+        await db.commit()
 
     msg_map = {
         "approved": "Report generation started — check Reports in a few seconds",
@@ -1247,6 +1534,61 @@ async def action_alert(
         "status": body.status,
         "report_task_id": task_id,
         "message": msg_map.get(body.status, "Done"),
+    }
+
+
+@alerts_router.post("/{alert_id}/override-approve", response_model=dict)
+async def override_approve_alert(
+    alert_id: str,
+    body: S.AlertOverrideApprove,
+    current_user: M.User = Depends(require_reader),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Manually approve any pending alert, bypassing the AI-verdict and match-score
+    gates. Requires a non-empty override_reason. Fully audited: overridden_by, overridden_at,
+    override_reason are written to the alert row and a note is appended.
+    """
+    alert = await db.get(M.Alert, alert_id)
+    if not alert:
+        raise HTTPException(404, "Alert not found")
+
+    if alert.status != "pending":
+        raise HTTPException(
+            400,
+            f"Cannot override: alert is '{alert.status}' — only pending alerts can be overridden.",
+        )
+
+    # Manual override: an analyst can approve any pending alert with a written
+    # reason, whatever the AI verdict or match score. Fully audited below.
+    score = _safe_score(alert.match_score)
+    now = datetime.utcnow()
+    alert.status         = "approved"
+    alert.reviewed_at    = now
+    alert.reviewed_by    = current_user.username
+    alert.overridden_by  = current_user.username
+    alert.overridden_at  = now
+    alert.override_reason = body.override_reason
+    alert.notes = _append_note(
+        alert.notes,
+        f"[OVERRIDE] AI verification bypassed by {current_user.username}. "
+        f"Original verdict: {alert.ai_verdict or 'none'}, match score {score * 100:.0f}%. "
+        f"Reason: {body.override_reason}",
+    )
+    await db.commit()
+
+    task = generate_report_task.delay(alert_id)
+    logger.warning(
+        "[OVERRIDE] alert=%s approved by=%s bypassing AI verdict='%s' score=%.2f reason=%r",
+        alert_id, current_user.username, alert.ai_verdict or "blank", score, body.override_reason,
+    )
+
+    return {
+        "alert_id":       alert_id,
+        "status":         "approved",
+        "report_task_id": task.id,
+        "overridden_by":  current_user.username,
+        "message":        "Override approved — report generation started.",
     }
 
 
@@ -1272,7 +1614,7 @@ async def ai_verify_alert(
 
     score = _safe_score(alert.match_score)
 
-    if score < 0.80 and alert.match_method != "manual":
+    if score < 0.80 and alert.match_method not in ("manual", "ai_asset_match", "ai_screen"):
         raise HTTPException(
             400,
             f"AI verification requires match score >= 80%. Current score is {score * 100:.0f}%.",
@@ -1301,6 +1643,9 @@ async def ai_verify_alert(
         match_method=alert.match_method or "",
         match_score=score,
     )
+
+    if result.get("error"):
+        raise HTTPException(502, f"AI verification failed: {result.get('reason') or result.get('error')}")
 
     verdict = result.get("verdict")
     confidence = result.get("confidence")
@@ -1538,27 +1883,337 @@ async def regenerate_report(
     }
 
 
-def _send_report_email(report: M.Report) -> None:
+_BROADCAST_TEST_EMAIL = "dinakaran@mitesp.com"
+
+# Remediation string for the PHP advisory broadcast.
+# The template splits on re.split(r'\.\s+', ...) to produce a numbered list,
+# so each of the 4 phases ends with '. ' (period + space) as its boundary,
+# and ALL internal sub-points use semicolons — never '. ' — so no mid-phase
+# splits occur.  Version numbers (8.5.12 etc.) have '.' followed by a digit,
+# never a space, so they are safe.  "e.g." is avoided for the same reason.
+_PHP_REMEDIATION = (
+    # Phase 1 — inventory
+    "Inventory every PHP installation — locate all instances including vendor "
+    "appliances and Windows software bundling php.exe or php-cgi.exe; hosting "
+    "control panels (cPanel, Plesk); container images in registries (Artifact "
+    "Registry, Docker Hub) using vulnerable base images; and CMS applications "
+    "(WordPress, Drupal, Joomla, Magento); flag any system on PHP 8.1 or older "
+    "as End-of-Life — those versions will not receive official patches. "
+    # Phase 2 — patching
+    "Patch the PHP runtime — upgrade to the fixed releases: PHP 8.5 to 8.5.12; "
+    "PHP 8.4 to 8.4.27; PHP 8.3 to 8.3.36; PHP 8.2 to 8.2.35; for EOL versions "
+    "(7.4, 8.0, 8.1) upgrade to PHP 8.2+ or apply LTS vendor backports "
+    "(CloudLinux, TuxCare) or the minimal source backports published by the PHP "
+    "security team for those branches; rebuild container images on managed "
+    "services (GKE, Cloud Run, ECS) with patched PHP and redeploy; after "
+    "updating, fully restart all PHP worker processes (systemctl restart php-fpm, "
+    "systemctl restart apache2) — the patched code will not load into memory "
+    "otherwise. "
+    # Phase 3 — interim config mitigations
+    "Apply interim mitigations in the effective php.ini (non-overridable at "
+    "runtime): set session.upload_progress.enabled=0 (mitigates CVE-2026-109619) "
+    "and memory_limit=-1 (mitigates CVE-2026-109618 out-of-memory corruption); "
+    "restart the PHP service for these to take effect. "
+    # Phase 4 — network / WAF containment
+    "Network and WAF containment — deploy full-transaction detection (supported "
+    "by WAFs such as Cloudflare) that inspects both the HTTP request and the "
+    "origin response; enable WAF managed rulesets: Google Cloud Armor (File "
+    "Upload and RFI categories in enforced mode); AWS WAF (block oversized "
+    "request components and HTTP request bodies); Imunify360/LiteSpeed (update "
+    "rulesets to 8.84 or 8.85); create WAF rules to block POST requests "
+    "injecting PHPSESSID anomalously as a cookie key or "
+    "PHP_SESSION_UPLOAD_PROGRESS into request body or headers; block "
+    "multipart/form-data requests on paths where file uploads are not required; "
+    "and move vulnerable EOL servers entirely off the public internet behind a "
+    "strict VPN or zero-trust access proxy until upgraded."
+)
+
+_PHP_GENERIC_THREAT = (
+    "Organisations running PHP in their environment should immediately apply "
+    "the latest PHP security patches, restrict network access to vulnerable "
+    "services, and monitor for signs of compromise."
+)
+
+
+@reports_router.post("/{report_id}/broadcast", response_model=dict)
+async def broadcast_report(
+    report_id: str,
+    client_ids: List[str] = Form(default=[]),
+    test: bool = Form(default=False),
+    preview_for: Optional[str] = Form(default=None),
+    current_user: M.User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Send an existing report's advisory through the full _build_email_html
+    template to multiple clients.  Each client receives a separate Graph
+    sendMail addressed only to their own TO + CC.  The stored report_data is
+    deep-copied and patched in-memory; the original report row is never
+    mutated.
+
+    preview_for: client_id  — render HTML for that client, return without sending.
+    test: true              — send only to dinakaran@mitesp.com (ignores client_ids).
+    test: false             — send to every client in client_ids, one message each.
+    """
+    from sqlalchemy.orm import selectinload
+
+    # ── Load source report ────────────────────────────────────────────────────
+    q = await db.execute(
+        select(M.Report)
+        .options(selectinload(M.Report.client))
+        .where(M.Report.id == report_id)
+    )
+    report = q.scalar_one_or_none()
+    if not report:
+        raise HTTPException(404, "Report not found")
+    if not report.report_data:
+        raise HTTPException(400, "Report has no stored report_data")
+
+    if not preview_for and not (
+        settings.SMTP_USER and settings.SMTP_CLIENT_ID and settings.SMTP_CLIENT_SECRET
+    ):
+        raise HTTPException(400, "Email (Graph API) is not configured on this server")
+
+    # ── Build patched data copy — original row is never touched ──────────────
+    data = copy.deepcopy(report.report_data)
+
+    # Edit 1: both CVE IDs
+    data["cve_ids"] = "CVE-2026-109618, CVE-2026-109619"
+
+    # Edit 2: generic threat summary — no client name in any recipient's email
+    data["client_note"]    = _PHP_GENERIC_THREAT
+    data["threat_summary"] = _PHP_GENERIC_THREAT
+
+    # Edit 3: detailed four-step remediation
+    data["remediation"] = _PHP_REMEDIATION
+
+    # Edit 4: fresh alert number shared across this broadcast campaign
+    new_alert_number     = f"MITESP2610-{secrets.token_hex(3).upper()}"
+    data["alert_number"] = new_alert_number
+    data["generated_at"] = datetime.utcnow().isoformat()
+
+    # Edit 5: detailed monitoring guidance as an inline HTML list
+    _monitoring_items = [
+        "Monitor PHP worker behaviour: alert on PHP worker processes "
+        "(php-fpm) unexpectedly spawning shells (bash, sh, cmd), "
+        "interpreters, or download tools (curl, wget).",
+        "Scan for webshells: look for newly created .php files in web roots, "
+        "unexpected cron jobs or scheduled tasks, and newly created local accounts.",
+        "Review network egress: monitor outbound traffic for reverse-shell "
+        "initialisation patterns (connections via /dev/tcp/, fsockopen, or mkfifo).",
+        "Leverage threat intel platforms: if you use Google Security Operations, "
+        "Wiz, or Huntress, ensure their curated detection rules for PHP2Shell "
+        "are enabled and actively monitoring.",
+    ]
+    _lis = "".join(
+        f'<li style="margin-bottom:6px;">{item}</li>'
+        for item in _monitoring_items
+    )
+    data["monitoring_guidance"] = (
+        f'<ul style="margin:0; padding-left:18px;">{_lis}</ul>'
+    )
+
+    # Edit 6: five references — template has 4 slots, so refs 4+5 share slot 4
+    data["references"] = [
+        "https://www.securityweek.com/php2shell-mass-exploitation-looms-for-leaked-critical-php-flaws/",
+        "https://www.sophos.com/en-us/blog/proof-of-concept-exploit-released-for-php-vulnerabilities-109618-109619",
+        "https://www.tenable.com/blog/php2shell-cve-2026-109618-cve-2026-109619-frequently-asked-questions-about-critical-php-remote",
+        # refs 4 and 5 packed into the final template slot with a line break
+        "https://cloud.google.com/blog/products/identity-security/responding-to-core-php-vulnerabilities-cve-2026-109618-cve-2026-109619"
+        "<br>"
+        "https://blog.cloudflare.com/php-vulnerabilities-waf-protection/",
+    ]
+
+    # Neutralise any residual source-client name in the data copy
+    data["client_name"] = "All Clients"
+
+    # Safety: strip any "[CONFIRM..." placeholder markers from every string field
+    import re as _re
+    _confirm_pat = _re.compile(r"\[CONFIRM[^\]]*\]", _re.IGNORECASE)
+
+    def _strip_confirm(obj):
+        if isinstance(obj, str):
+            return _confirm_pat.sub("", obj).strip()
+        if isinstance(obj, list):
+            return [_strip_confirm(i) for i in obj]
+        if isinstance(obj, dict):
+            return {k: _strip_confirm(v) for k, v in obj.items()}
+        return obj
+
+    data = _strip_confirm(data)
+
+    subject = (
+        f"[CTI Advisory] {data.get('title', new_alert_number)} "
+        f"— {data.get('severity', 'CRITICAL')}"
+    )
+
+    # ── Preview mode — render for one client, return HTML, send nothing ───────
+    if preview_for:
+        q2     = await db.execute(select(M.Client).where(M.Client.id == preview_for))
+        pclient = q2.scalar_one_or_none()
+        if not pclient:
+            raise HTTPException(404, f"Preview client {preview_for!r} not found")
+        html = _build_email_html(data, new_alert_number, pclient.name, trusted_html=True)
+        return {
+            "preview":      True,
+            "alert_number": new_alert_number,
+            "client_name":  pclient.name,
+            "jmsl_in_html": "JMSL" in html,
+            "cve_ids_in_html": "CVE-2026-109619" in html,
+            "html":         html,
+        }
+
+    # ── Determine send targets ────────────────────────────────────────────────
+    if test:
+        targets = [{
+            "client_id":   None,
+            "client_name": f"Test ({_BROADCAST_TEST_EMAIL})",
+            "to":          [_BROADCAST_TEST_EMAIL],
+            "cc":          [],
+        }]
+    else:
+        if not client_ids:
+            raise HTTPException(400, "Select at least one client")
+        result = await db.execute(
+            select(M.Client).where(M.Client.id.in_(client_ids))
+        )
+        clients = list(result.scalars().all())
+        if not clients:
+            raise HTTPException(404, "No matching clients found for the given IDs")
+        targets = []
+        for c in clients:
+            to_addrs = [a.strip() for a in c.email.split(",") if a.strip()]
+            cc_addrs = [a.strip() for a in (c.email_cc or "").split(",") if a.strip()]
+            targets.append({
+                "client_id":   c.id,
+                "client_name": c.name,
+                "to":          to_addrs,
+                "cc":          cc_addrs,
+            })
+
+    # ── Send per client — one Graph sendMail each, failure-isolated ───────────
+    loop    = asyncio.get_event_loop()
+    results = []
+
+    for target in targets:
+        client_html = _build_email_html(data, new_alert_number, target["client_name"], trusted_html=True)
+        try:
+            await loop.run_in_executor(
+                None,
+                _send_patch_tuesday_single,
+                target["to"],
+                target["cc"],
+                subject,
+                client_html,
+                None,
+                None,
+            )
+            success      = True
+            error_detail = None
+            logger.info(
+                "[Broadcast] Sent %s → %s (%s) by %s",
+                new_alert_number, target["client_name"],
+                ", ".join(target["to"]), current_user.username,
+            )
+        except Exception as exc:
+            success      = False
+            error_detail = str(exc)
+            logger.error("[Broadcast] Failed → %s: %s", target["client_name"], exc)
+
+        log_entry = M.PatchTuesdaySend(
+            subject         = subject,
+            client_id       = target["client_id"],
+            client_name     = target["client_name"],
+            recipient_email = ", ".join(target["to"]),
+            success         = success,
+            error_detail    = error_detail,
+            triggered_by    = current_user.username,
+            is_test         = test,
+        )
+        db.add(log_entry)
+        await db.commit()
+
+        results.append({
+            "client_id":   target["client_id"],
+            "client_name": target["client_name"],
+            "email":       ", ".join(target["to"]),
+            "success":     success,
+            "error":       error_detail,
+        })
+
+    return {
+        "ok":           all(r["success"] for r in results),
+        "test":         test,
+        "alert_number": new_alert_number,
+        "sent":         sum(1 for r in results if r["success"]),
+        "failed":       sum(1 for r in results if not r["success"]),
+        "results":      results,
+    }
+
+
+def _acquire_graph_token() -> str:
+    """Acquire an OAuth2 access token for Microsoft Graph using client credentials."""
     import msal
-    import json
-    import urllib.request
-    import urllib.error
-
-    data        = report.report_data or {}
-    client_name = report.client.name if report.client else "Client"
-    subject     = f"[CTI Advisory] {data.get('title', report.alert_number)} — {data.get('severity', 'HIGH')}"
-    html_body   = _build_email_html(data, report.alert_number, client_name)
-
     app = msal.ConfidentialClientApplication(
         settings.SMTP_CLIENT_ID,
         authority=f"https://login.microsoftonline.com/{settings.SMTP_TENANT_ID}",
         client_credential=settings.SMTP_CLIENT_SECRET,
     )
-    result = app.acquire_token_for_client(
-        scopes=["https://graph.microsoft.com/.default"]
-    )
+    result = app.acquire_token_for_client(scopes=["https://graph.microsoft.com/.default"])
     if "access_token" not in result:
         raise RuntimeError(f"OAuth2 token error: {result.get('error_description', result)}")
+    return result["access_token"]
+
+
+def _graph_send_mail(
+    access_token: str,
+    to_recipients: list,
+    cc_recipients: list,
+    subject: str,
+    html_body: str,
+    attachments: Optional[list] = None,
+) -> None:
+    """
+    Dispatch a single sendMail call to Microsoft Graph.
+
+    attachments: list of Graph fileAttachment dicts, each with keys:
+      @odata.type, name, contentType, contentBytes (base64 string)
+    Omit or pass None for emails with no attachment (advisory sends).
+    """
+    import json
+    import urllib.request
+    import urllib.error
+
+    message: dict = {
+        "subject": subject,
+        "body": {"contentType": "HTML", "content": html_body},
+        "toRecipients": to_recipients,
+        "ccRecipients": cc_recipients,
+    }
+    if attachments:
+        message["attachments"] = attachments
+
+    from core.mail_guard import guard_graph_message
+    guard_graph_message(message)
+
+    url = f"https://graph.microsoft.com/v1.0/users/{settings.SMTP_USER}/sendMail"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"message": message}).encode("utf-8"),
+        headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(req, timeout=60)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Graph API error {e.code}: {e.read().decode()}")
+
+
+def _send_report_email(report: M.Report) -> None:
+    data        = report.report_data or {}
+    client_name = report.client.name if report.client else "Client"
+    subject     = f"[CTI Advisory] {data.get('title', report.alert_number)} — {data.get('severity', 'HIGH')}"
+    html_body   = _build_email_html(data, report.alert_number, client_name)
 
     client_email = report.client.email if report.client else None
     if not client_email:
@@ -1569,44 +2224,17 @@ def _send_report_email(report: M.Report) -> None:
         for addr in client_email.split(",")
         if addr.strip()
     ]
-
     cc_recipients = [
         {"emailAddress": {"address": addr.strip()}}
         for addr in (getattr(report.client, "email_cc", "") or "").split(",")
         if addr.strip()
     ]
 
-    email_payload = {
-        "message": {
-            "subject": subject,
-            "body": {"contentType": "HTML", "content": html_body},
-            "toRecipients": to_recipients,
-            "ccRecipients": cc_recipients,
-        }
-    }
+    token = _acquire_graph_token()
+    _graph_send_mail(token, to_recipients, cc_recipients, subject, html_body)
+    logger.info("[Email] Report %s sent to %s", report.alert_number, client_email)
 
-    url     = f"https://graph.microsoft.com/v1.0/users/{settings.SMTP_USER}/sendMail"
-    headers = {
-        "Authorization": f"Bearer {result['access_token']}",
-        "Content-Type":  "application/json",
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(email_payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        urllib.request.urlopen(req)
-        logger.info(
-            "[Email] Report %s sent to %s",
-            report.alert_number,
-            client_email,
-        )
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Graph API error {e.code}: {e.read().decode()}")
-
-def _build_email_html(data: dict, alert_number: str, client_name: str) -> str:
+def _build_email_html(data: dict, alert_number: str, client_name: str, trusted_html: bool = False) -> str:
     import base64, pathlib as _pl, re
     from datetime import datetime
 
@@ -1656,14 +2284,14 @@ def _build_email_html(data: dict, alert_number: str, client_name: str) -> str:
         filtered = [i for i in items.values() if i]
         if not filtered:
             return "—"
-        lis = "".join(f'<li style="margin-bottom:6px;">{item}</li>' for item in filtered)
+        lis = "".join(f'<li style="margin-bottom:6px;">{escape(str(item))}</li>' for item in filtered)
         return f'<ul style="margin:0; padding-left:18px;">{lis}</ul>'
 
     def make_ol(items):
         filtered = [i for i in items.values() if i]
         if not filtered:
             return "—"
-        lis = "".join(f'<li style="margin-bottom:7px;">{item}</li>' for item in filtered)
+        lis = "".join(f'<li style="margin-bottom:7px;">{escape(str(item))}</li>' for item in filtered)
         return f'<ol style="margin:0; padding-left:18px;">{lis}</ol>'
 
     # remediation is a single string — split into sentences
@@ -1720,15 +2348,32 @@ def _build_email_html(data: dict, alert_number: str, client_name: str) -> str:
         "{{ORGANIZATION_NAME}}":       "Millennium IT ESP",
     }
 
+    # Report fields come from LLM output and CVE feed text: escape them so
+    # feed-supplied markup can't inject HTML/links into client emails.
+    # trusted_html=True is only for analyst-authored content (the broadcast
+    # endpoint builds its own HTML lists/links); never for LLM/feed data.
+    raw_html = {"{{LOGO_SRC}}", "{{IMPACT_LIST}}", "{{REMEDIATION_LIST}}"}
+    if trusted_html:
+        raw_html |= {"{{MONITORING_GUIDANCE}}", "{{REFERENCE_1}}", "{{REFERENCE_2}}",
+                     "{{REFERENCE_3}}", "{{REFERENCE_4}}"}
     for placeholder, value in replacements.items():
-        template = template.replace(placeholder, value if value else "")
+        value = value if value else ""
+        if placeholder not in raw_html:
+            value = escape(str(value))
+        template = template.replace(placeholder, value)
 
     return template
 
+samples_router = APIRouter(prefix="/sample-reports", tags=["Sample Reports"])
+
+
+@samples_router.get("")
 async def get_sample_reports(
     _: M.User = Depends(require_reader),
     db: AsyncSession = Depends(get_db),
 ):
+    # This handler existed without a route decorator, so the Sample Reports
+    # page's list call returned 405 and the page always showed empty.
     result = await db.execute(select(M.SampleReport).order_by(desc(M.SampleReport.uploaded_at)))
     reports = result.scalars().all()
 
@@ -1742,9 +2387,6 @@ async def get_sample_reports(
         }
         for report in reports
     ]
-
-
-samples_router = APIRouter(prefix="/sample-reports", tags=["Sample Reports"])
 
 
 @samples_router.post("/upload")
@@ -2122,6 +2764,51 @@ async def backfill_affected_products(
     return {"updated": updated, "skipped": skipped, "total": len(ids_to_process)}
 
 
+@system_router.get("/ai-screen/status")
+async def ai_screen_status(
+    _: M.User = Depends(require_reader),
+    db: AsyncSession = Depends(get_db),
+):
+    """Scheduled AI screening: settings, queue size and the last runs."""
+    from datetime import timedelta
+
+    since = datetime.utcnow() - timedelta(days=settings.AI_SCREEN_LOOKBACK_DAYS)
+    pending = await db.scalar(
+        select(func.count(M.CVE.id)).where(
+            M.CVE.ai_screened_at.is_(None),
+            M.CVE.ai_screen_attempts < settings.AI_SCREEN_MAX_ATTEMPTS,
+            M.CVE.date_added >= since,
+        )
+    ) or 0
+    runs = (await db.execute(
+        select(M.PollLog).where(M.PollLog.source == "ai_screen").order_by(desc(M.PollLog.run_at)).limit(10)
+    )).scalars().all()
+    return {
+        "enabled": settings.AI_SCREEN_ENABLED,
+        "provider": settings.AI_SCREEN_PROVIDER,
+        "model": settings.AI_SCREEN_MODEL if settings.AI_SCREEN_PROVIDER.lower() != "azure"
+                 else (settings.AI_SCREEN_AZURE_DEPLOYMENT or settings.AZURE_OPENAI_DEPLOYMENT),
+        "interval_hours": settings.AI_SCREEN_INTERVAL_HOURS,
+        "lookback_days": settings.AI_SCREEN_LOOKBACK_DAYS,
+        "pending_cves": pending,
+        "runs": [
+            {
+                "run_at": r.run_at.isoformat() + "Z" if r.run_at else None,
+                "cves_screened": r.new_cves, "alerts_created": r.new_alerts,
+                "duration_seconds": r.duration_seconds, "error": r.error,
+            }
+            for r in runs
+        ],
+    }
+
+
+@system_router.post("/ai-screen/run")
+async def ai_screen_run_now(_: M.User = Depends(require_admin)):
+    """Queue a screening run now (same job the 3-hourly schedule runs)."""
+    task = ai_screen_cves_task.delay(force=True)
+    return {"status": "queued", "task_id": task.id}
+
+
 async def _last_poll_time(db: AsyncSession, source: str):
     result = await db.execute(
         select(M.PollLog)
@@ -2136,3 +2823,285 @@ async def _last_poll_time(db: AsyncSession, source: str):
         return row.run_at
 
     return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PATCH TUESDAY
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# Graph API hard limit for inline base64 attachments via the simple sendMail path.
+# Above this size the request is rejected by the API. The upload-session path
+# would handle larger files but is significantly more complex; reject early
+# with a clear message so the user can reduce the file size.
+_PT_PDF_MAX_BYTES = 3 * 1024 * 1024  # 3 MB
+
+# Fixed test recipient — never send to real clients during development.
+_PT_TEST_EMAIL = "dinakaran@mitesp.com"
+
+
+def _build_patch_tuesday_html(subject: str, body_text: str) -> str:
+    """
+    Branded HTML for Patch Tuesday bulletins.
+    Reuses the same logo embed, colour palette, and footer as advisory emails.
+    """
+    import base64
+    import pathlib as _pl
+    from datetime import datetime
+
+    logo_path = _pl.Path(__file__).parent.parent / "static" / "MIT_LOGO.png"
+    if logo_path.exists():
+        b64 = base64.b64encode(logo_path.read_bytes()).decode()
+        logo_src = f"data:image/png;base64,{b64}"
+    else:
+        logo_src = ""
+
+    from html import escape as _esc
+    date_str   = datetime.now().strftime("%B %d, %Y")
+    body_html  = "<br>".join(_esc(line) for line in body_text.splitlines())
+    subject    = _esc(subject)
+    logo_tag   = (
+        f'<img src="{logo_src}" alt="Millennium IT ESP" height="40" style="display:block;">'
+        if logo_src else ""
+    )
+
+    return f"""\
+<!DOCTYPE html><html><body style="margin:0;padding:0;background:#f4f6f8;font-family:Arial,sans-serif;">
+<table width="100%" cellspacing="0" cellpadding="0" style="background:#f4f6f8;padding:24px 0;">
+<tr><td align="center">
+  <table width="640" cellspacing="0" cellpadding="0"
+    style="background:#fff;border:1px solid #d9dee5;border-top:6px solid #d71920;">
+    <tr><td style="padding:20px 30px;border-bottom:1px solid #e5e7eb;">
+      <table width="100%" cellspacing="0" cellpadding="0"><tr>
+        <td>{logo_tag}</td>
+        <td align="right" style="font-family:Arial,sans-serif;font-size:11px;color:#6b7280;">
+          Security Advisory<br>{date_str}
+        </td>
+      </tr></table>
+    </td></tr>
+    <tr><td style="padding:24px 30px 10px;">
+      <div style="font-size:11px;color:#6b7280;text-transform:uppercase;letter-spacing:1px;font-weight:bold;margin-bottom:6px;">
+        Patch Tuesday Bulletin — Millennium IT ESP CTI
+      </div>
+      <h1 style="margin:0;font-size:22px;color:#111827;font-family:Arial,sans-serif;">{subject}</h1>
+    </td></tr>
+    <tr><td style="padding:14px 30px 30px;font-size:14px;line-height:22px;color:#374151;font-family:Arial,sans-serif;">
+      <p style="margin:0;">{body_html}</p>
+    </td></tr>
+    <tr><td style="padding:16px 30px;background:#111827;color:#e5e7eb;font-size:12px;font-family:Arial,sans-serif;">
+      This bulletin is issued by the Millennium IT ESP Cyber Threat Intelligence team.<br>
+      For queries, contact your designated security analyst.
+    </td></tr>
+  </table>
+</td></tr></table>
+</body></html>"""
+
+
+def _send_patch_tuesday_single(
+    to_addresses: list,
+    cc_addresses: list,
+    subject: str,
+    html_body: str,
+    pdf_bytes: Optional[bytes],
+    pdf_filename: Optional[str],
+) -> None:
+    """
+    Sync helper (runs in executor). Acquires a fresh token and dispatches one
+    Graph sendMail for a single recipient set.  Called once per client so a
+    failure for one client does not block the others.
+    """
+    import base64
+
+    token = _acquire_graph_token()
+
+    to_r = [{"emailAddress": {"address": a}} for a in to_addresses]
+    cc_r = [{"emailAddress": {"address": a}} for a in cc_addresses]
+
+    attachments = None
+    if pdf_bytes and pdf_filename:
+        attachments = [{
+            "@odata.type": "#microsoft.graph.fileAttachment",
+            "name": pdf_filename,
+            "contentType": "application/pdf",
+            "contentBytes": base64.b64encode(pdf_bytes).decode(),
+        }]
+
+    _graph_send_mail(token, to_r, cc_r, subject, html_body, attachments)
+
+
+patch_tuesday_router = APIRouter(prefix="/patch-tuesday", tags=["Patch Tuesday"])
+
+
+@patch_tuesday_router.post("/send", response_model=dict)
+async def patch_tuesday_send(
+    subject: str = Form(...),
+    body: str = Form(...),
+    client_ids: List[str] = Form(default=[]),
+    test: bool = Form(default=False),
+    pdf: Optional[UploadFile] = File(default=None),
+    current_user: M.User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Manual Patch Tuesday bulk send.
+
+    Accepts: subject, body (plain text), list of client IDs, optional PDF
+    attachment (≤ 3 MB), and a test flag.
+
+    When test=true  → sends only to dinakaran@mitesp.com regardless of client_ids.
+    When test=false → sends to each selected client's TO + CC addresses.
+
+    One client failing does NOT abort the rest.  A per-client result array is
+    always returned so the caller knows exactly who received the email.
+    """
+    # ── Validate body ─────────────────────────────────────────────────────────
+    if not body.strip():
+        raise HTTPException(400, "Message body cannot be empty")
+
+    if not subject.strip():
+        raise HTTPException(400, "Subject cannot be empty")
+
+    # ── Validate Graph config ─────────────────────────────────────────────────
+    if not (settings.SMTP_USER and settings.SMTP_CLIENT_ID and settings.SMTP_CLIENT_SECRET):
+        raise HTTPException(400, "Email (Graph API) is not configured on this server")
+
+    # ── Validate PDF (optional) ───────────────────────────────────────────────
+    pdf_bytes: Optional[bytes] = None
+    pdf_filename: Optional[str] = None
+
+    if pdf and pdf.filename:
+        pdf_bytes = await pdf.read()
+        pdf_filename = pdf.filename
+
+        if len(pdf_bytes) > _PT_PDF_MAX_BYTES:
+            size_kb = len(pdf_bytes) // 1024
+            raise HTTPException(
+                400,
+                f"PDF is {size_kb} KB, which exceeds the 3 MB limit. "
+                "Microsoft Graph's simple sendMail path rejects inline base64 "
+                "attachments larger than ~3–4 MB. Please reduce the file size "
+                "before uploading.",
+            )
+
+        # Check PDF magic bytes (%PDF)
+        if not pdf_bytes[:4] == b"%PDF":
+            raise HTTPException(400, "Attachment must be a PDF file")
+
+    # ── Build HTML ────────────────────────────────────────────────────────────
+    html_body = _build_patch_tuesday_html(subject, body)
+
+    # ── Determine targets ─────────────────────────────────────────────────────
+    if test:
+        targets = [{
+            "client_id":   None,
+            "client_name": f"Test ({_PT_TEST_EMAIL})",
+            "to":          [_PT_TEST_EMAIL],
+            "cc":          [],
+        }]
+    else:
+        if not client_ids:
+            raise HTTPException(400, "Select at least one client")
+
+        result = await db.execute(
+            select(M.Client).where(M.Client.id.in_(client_ids))
+        )
+        clients = list(result.scalars().all())
+        if not clients:
+            raise HTTPException(404, "No matching clients found for the given IDs")
+
+        targets = []
+        for c in clients:
+            to_addrs = [a.strip() for a in c.email.split(",") if a.strip()]
+            cc_addrs = [a.strip() for a in (c.email_cc or "").split(",") if a.strip()]
+            targets.append({
+                "client_id":   c.id,
+                "client_name": c.name,
+                "to":          to_addrs,
+                "cc":          cc_addrs,
+            })
+
+    # ── Send + log (partial-failure safe) ────────────────────────────────────
+    loop    = asyncio.get_event_loop()
+    results = []
+
+    for target in targets:
+        try:
+            await loop.run_in_executor(
+                None,
+                _send_patch_tuesday_single,
+                target["to"],
+                target["cc"],
+                subject,
+                html_body,
+                pdf_bytes,
+                pdf_filename,
+            )
+            success      = True
+            error_detail = None
+            logger.info(
+                "[PatchTuesday] Sent '%s' → %s (%s) by %s",
+                subject, target["client_name"], ", ".join(target["to"]),
+                current_user.username,
+            )
+        except Exception as exc:
+            success      = False
+            error_detail = str(exc)
+            logger.error(
+                "[PatchTuesday] Failed → %s: %s",
+                target["client_name"], exc,
+            )
+
+        log_entry = M.PatchTuesdaySend(
+            subject         = subject,
+            client_id       = target["client_id"],
+            client_name     = target["client_name"],
+            recipient_email = ", ".join(target["to"]),
+            success         = success,
+            error_detail    = error_detail,
+            triggered_by    = current_user.username,
+            is_test         = test,
+        )
+        db.add(log_entry)
+        await db.commit()
+
+        results.append({
+            "client_id":   target["client_id"],
+            "client_name": target["client_name"],
+            "email":       ", ".join(target["to"]),
+            "success":     success,
+            "error":       error_detail,
+        })
+
+    return {
+        "ok":      all(r["success"] for r in results),
+        "test":    test,
+        "sent":    sum(1 for r in results if r["success"]),
+        "failed":  sum(1 for r in results if not r["success"]),
+        "results": results,
+    }
+
+
+@patch_tuesday_router.get("/sends", response_model=list)
+async def patch_tuesday_history(
+    limit: int = Query(default=100, le=500),
+    _: M.User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return the most recent Patch Tuesday send log entries, newest first."""
+    q      = select(M.PatchTuesdaySend).order_by(desc(M.PatchTuesdaySend.sent_at)).limit(limit)
+    result = await db.execute(q)
+    rows   = result.scalars().all()
+    return [
+        {
+            "id":              r.id,
+            "sent_at":         r.sent_at.isoformat(),
+            "subject":         r.subject,
+            "client_id":       r.client_id,
+            "client_name":     r.client_name,
+            "recipient_email": r.recipient_email,
+            "success":         r.success,
+            "error_detail":    r.error_detail,
+            "triggered_by":    r.triggered_by,
+            "is_test":         r.is_test,
+        }
+        for r in rows
+    ]

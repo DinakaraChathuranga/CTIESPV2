@@ -79,15 +79,17 @@ Return this exact JSON schema:
 
 
 async def _call_openai(prompt: str) -> str:
-    """Primary LLM: OpenAI API."""
-    from openai import AsyncOpenAI
-    api_key = settings.OPENAI_API_KEY
-    if not api_key:
-        raise RuntimeError("OPENAI_API_KEY not set")
-    model = settings.OPENAI_MODEL
-    client = AsyncOpenAI(api_key=api_key)
+    """Primary LLM: Azure OpenAI."""
+    from openai import AsyncAzureOpenAI
+    if not settings.AZURE_OPENAI_API_KEY:
+        raise RuntimeError("AZURE_OPENAI_API_KEY not set")
+    client = AsyncAzureOpenAI(
+        azure_endpoint=settings.AZURE_OPENAI_ENDPOINT,
+        api_key=settings.AZURE_OPENAI_API_KEY,
+        api_version=settings.AZURE_OPENAI_API_VERSION,
+    )
     response = await client.chat.completions.create(
-        model=model,
+        model=settings.AZURE_OPENAI_DEPLOYMENT,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt},

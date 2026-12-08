@@ -85,13 +85,13 @@ async def verify_cve_asset_match(
     match_method: str,
     match_score: float,
 ) -> dict:
-    if not settings.OPENAI_API_KEY:
+    if not settings.AZURE_OPENAI_API_KEY:
         return {
             "verdict": "ERROR",
             "confidence": 0.0,
-            "reason": "OPENAI_API_KEY is not configured in .env.",
-            "recommended_action": "Set OPENAI_API_KEY in .env and restart the backend.",
-            "error": "missing_openai_api_key",
+            "reason": "AZURE_OPENAI_API_KEY is not configured in .env.",
+            "recommended_action": "Set AZURE_OPENAI_API_KEY in .env and restart the backend.",
+            "error": "missing_azure_openai_api_key",
         }
 
     prompt = USER_PROMPT.format(
@@ -108,11 +108,15 @@ async def verify_cve_asset_match(
     )
 
     try:
-        from openai import AsyncOpenAI
+        from openai import AsyncAzureOpenAI
 
-        client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+        client = AsyncAzureOpenAI(
+            azure_endpoint=settings.AZURE_OPENAI_ENDPOINT,
+            api_key=settings.AZURE_OPENAI_API_KEY,
+            api_version=settings.AZURE_OPENAI_API_VERSION,
+        )
         response = await client.chat.completions.create(
-            model=settings.OPENAI_MODEL,
+            model=settings.AZURE_OPENAI_DEPLOYMENT,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user",   "content": prompt},

@@ -68,12 +68,14 @@ export const clientsAPI = {
 
 // ── CVEs API ──────────────────────────────────────────────────────────────────
 export const cvesAPI = {
-  list:   (params) => http.get('/cves', { params }),
-  count:  (params) => http.get('/cves/count', { params }),
-  get:    (id)     => http.get(`/cves/${id}`),
-  create: (data)   => http.post('/cves', data),
-  delete: (id)     => http.delete(`/cves/${id}`),
-  poll:   (source) => http.post(`/cves/poll/${source || 'all'}`),
+  list:        (params) => http.get('/cves', { params }),
+  count:       (params) => http.get('/cves/count', { params }),
+  get:         (id)     => http.get(`/cves/${id}`),
+  create:      (data)   => http.post('/cves', data),
+  delete:      (id)     => http.delete(`/cves/${id}`),
+  poll:        (source) => http.post(`/cves/poll/${source || 'all'}`),
+  rematch:     (id, data) => http.post(`/cves/${id}/rematch`, data),
+  rematchLogs: (id)     => http.get(`/cves/${id}/rematch-logs`),
 };
 
 // ── Alerts API ────────────────────────────────────────────────────────────────
@@ -89,6 +91,7 @@ export const alertsAPI = {
   // AI verify: calls OpenAI to confirm/deny the match (score >= 80% required)
   // Does NOT auto-approve — analyst still makes the final decision
   verify:      (id)     => http.post(`/alerts/${id}/verify`),
+  overrideApprove: (id, reason) => http.post(`/alerts/${id}/override-approve`, { override_reason: reason }),
   bulkApprove:      (data) => http.post('/alerts/bulk-approve',      data),
   bulkReject:       (data) => http.post('/alerts/bulk-reject',       data),
   bulkVerify:       (data) => http.post('/alerts/bulk-verify',       data),
@@ -168,3 +171,50 @@ export const notificationsAPI = {
   test:   ()             => http.post('/notifications/test'),
 };
 
+// ── Patch Tuesday API ─────────────────────────────────────────────────────────
+export const patchTuesdayAPI = {
+  // formData: FormData with subject, body, test, client_ids (multiple), optional pdf
+  send:    (formData) => http.post('/patch-tuesday/send', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 300000,   // 5 min — each client sends a separate Graph API call
+  }),
+  history: (limit = 50) => http.get('/patch-tuesday/sends', { params: { limit } }),
+};
+
+
+// ── Match exclusions (keywords ignored by all automatic matching) ───────────
+export const exclusionsAPI = {
+  list:    ()          => http.get('/match-exclusions'),
+  preview: (keyword)   => http.get('/match-exclusions/preview', { params: { keyword } }),
+  create:  (data)      => http.post('/match-exclusions', data),
+  update:  (id, data)  => http.patch(`/match-exclusions/${id}`, data),
+  delete:  (id)        => http.delete(`/match-exclusions/${id}`),
+};
+
+// ── Custom Report Scheduler API ──────────────────────────────────────────────
+export const schedulesAPI = {
+  list:   ()             => http.get('/report-schedules'),
+  get:    (id)           => http.get(`/report-schedules/${id}`),
+  create: (data)         => http.post('/report-schedules', data),
+  update: (id, data)     => http.put(`/report-schedules/${id}`, data),
+  delete: (id)           => http.delete(`/report-schedules/${id}`),
+  runs:   (id)           => http.get(`/report-schedules/${id}/runs`),
+  test:   (id, recipients) => http.post(`/report-schedules/${id}/test`, { recipients }, { timeout: 120000 }),
+  previewHtml: (id)      => http.get(`/report-schedules/${id}/preview`, { params: { format: 'html' }, responseType: 'text' }),
+  downloadCsv: async (id) => {
+    const token = localStorage.getItem('cti_token');
+    const res = await fetch(`/api/report-schedules/${id}/preview?format=csv`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
+    const blob = await res.blob();
+    let filename = 'cti-report.csv';
+    const m = (res.headers.get('content-disposition') || '').match(/filename="?([^";\n]+)"?/);
+    if (m) filename = m[1];
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  },
+};
