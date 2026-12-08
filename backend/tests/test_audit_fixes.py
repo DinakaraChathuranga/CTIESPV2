@@ -102,3 +102,24 @@ def test_all_tasks_land_on_a_consumed_queue():
         if name.startswith("workers.tasks."):
             q = routes.get(name, {}).get("queue", app.conf.task_default_queue)
             assert q in consumed, name
+
+
+def test_email_redirect_switch_rewrites_every_graph_send(monkeypatch):
+    import json
+    import urllib.request
+    from core.config import settings
+    from api.routes import _graph_send_mail
+
+    sent = []
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: sent.append(json.loads(req.data)))
+    monkeypatch.setattr(settings, "EMAIL_REDIRECT_TO", "tester@example.com")
+    _graph_send_mail("tok", [{"emailAddress": {"address": "client@real.test"}}],
+                     [{"emailAddress": {"address": "cc@real.test"}}], "Advisory", "<p>x</p>")
+    msg = sent[0]["message"]
+    assert [r["emailAddress"]["address"] for r in msg["toRecipients"]] == ["tester@example.com"]
+    assert msg["ccRecipients"] == []
+    assert "client@real.test" in msg["subject"]
+
+    monkeypatch.setattr(settings, "EMAIL_REDIRECT_TO", "")
+    _graph_send_mail("tok", [{"emailAddress": {"address": "client@real.test"}}], [], "Advisory", "<p>x</p>")
+    assert sent[1]["message"]["toRecipients"][0]["emailAddress"]["address"] == "client@real.test"

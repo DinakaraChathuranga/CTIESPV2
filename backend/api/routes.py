@@ -2165,6 +2165,9 @@ def _graph_send_mail(
     if attachments:
         message["attachments"] = attachments
 
+    from core.mail_guard import guard_graph_message
+    guard_graph_message(message)
+
     url = f"https://graph.microsoft.com/v1.0/users/{settings.SMTP_USER}/sendMail"
     req = urllib.request.Request(
         url,

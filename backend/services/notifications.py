@@ -133,6 +133,9 @@ async def send_admin_alert(db: AsyncSession, category: Category, subject: str, m
             }
         }
 
+        from core.mail_guard import guard_graph_message
+        guard_graph_message(payload["message"])
+
         url = f"https://graph.microsoft.com/v1.0/users/{settings.SMTP_USER}/sendMail"
         req = urllib.request.Request(
             url,
