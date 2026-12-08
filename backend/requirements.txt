@@ -60,3 +60,4 @@ aiofiles==23.2.1
 numpy==1.26.4
 click==8.1.7
 msal==1.28.0
+tzdata>=2024.1          # time zones for the report scheduler (slim image has none)

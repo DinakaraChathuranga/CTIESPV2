@@ -248,3 +248,71 @@ class NotificationRecipient(Base):
     enabled:           Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at:        Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
 
+
+
+# ─── Custom report scheduler ──────────────────────────────────────────────────
+
+class ReportSchedule(Base):
+    """A recurring summary email of the CTI reports/alerts shared with clients."""
+    __tablename__ = "report_schedules"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+
+    # 'daily' | 'weekly' | 'monthly' | 'dates'
+    frequency: Mapped[str] = mapped_column(String(20), nullable=False, default="weekly")
+    days_of_week: Mapped[Optional[list]] = mapped_column(JSON)      # weekly: [0..6], 0 = Monday
+    day_of_month: Mapped[Optional[int]] = mapped_column(Integer)    # monthly: 1..31 (clamped to month end)
+    run_dates: Mapped[Optional[list]] = mapped_column(JSON)         # dates: ["2026-12-15", ...]
+    time_of_day: Mapped[str] = mapped_column(String(5), nullable=False, default="08:00")  # HH:MM local
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="UTC")
+
+    # Report window: the lookback_days before each run
+    lookback_days: Mapped[int] = mapped_column(Integer, nullable=False, default=7)
+    # 'sent_reports' = advisories emailed to clients; 'alerts' = all alerts raised
+    content: Mapped[str] = mapped_column(String(30), nullable=False, default="sent_reports")
+    client_ids: Mapped[Optional[list]] = mapped_column(JSON)        # empty/None = all clients
+    min_severity: Mapped[Optional[str]] = mapped_column(String(20))
+    send_when_empty: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+
+    recipients: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    cc: Mapped[Optional[list]] = mapped_column(JSON)
+
+    created_by: Mapped[Optional[str]] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+    next_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime, index=True)  # UTC
+    last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    last_status: Mapped[Optional[str]] = mapped_column(String(20))
+    last_error: Mapped[Optional[str]] = mapped_column(Text)
+
+    runs: Mapped[List["ReportScheduleRun"]] = relationship(
+        "ReportScheduleRun", back_populates="schedule",
+        cascade="all, delete-orphan", passive_deletes=True,
+        order_by="desc(ReportScheduleRun.started_at)",
+    )
+
+
+class ReportScheduleRun(Base):
+    __tablename__ = "report_schedule_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    schedule_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("report_schedules.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    started_at: Mapped[datetime] = mapped_column(DateTime, default=now, index=True)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    period_start: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    period_end: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    # 'running' | 'sent' | 'skipped_empty' | 'failed'
+    status: Mapped[str] = mapped_column(String(20), default="running")
+    is_test: Mapped[bool] = mapped_column(Boolean, default=False)
+    triggered_by: Mapped[Optional[str]] = mapped_column(String(255))
+    recipients: Mapped[Optional[list]] = mapped_column(JSON)
+    item_count: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[Optional[str]] = mapped_column(Text)
+
+    schedule: Mapped["ReportSchedule"] = relationship("ReportSchedule", back_populates="runs")

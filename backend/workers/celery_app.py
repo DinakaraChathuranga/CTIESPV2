@@ -32,6 +32,7 @@ app.conf.update(
         "workers.tasks.poll_epss_task":  {"queue": "cti_feeds"},
         "workers.tasks.generate_report_task": {"queue": "reports"},
         "workers.tasks.auto_process_alert_task": {"queue": "default"},
+        "workers.tasks.dispatch_report_schedules_task": {"queue": "default"},
     },
     beat_schedule={
         "poll-nvd-every-6h": {
@@ -53,6 +54,11 @@ app.conf.update(
         "embed-assets-daily": {
             "task": "workers.tasks.embed_assets_task",
             "schedule": crontab(minute=0, hour=3),
+        },
+        # Custom Report Scheduler: sends any schedule whose next run is due.
+        "dispatch-report-schedules": {
+            "task": "workers.tasks.dispatch_report_schedules_task",
+            "schedule": crontab(minute="*/5"),
         },
 
     },
