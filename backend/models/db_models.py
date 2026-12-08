@@ -118,6 +118,12 @@ class CVE(Base):
     published_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     date_added: Mapped[datetime] = mapped_column(DateTime, default=now, index=True)
 
+    # Scheduled AI screening against client assets (every 3h, cheap model)
+    ai_screened_at: Mapped[Optional[datetime]] = mapped_column(DateTime, index=True)
+    ai_screen_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    ai_screen_model: Mapped[Optional[str]] = mapped_column(String(100))
+    ai_screen_result: Mapped[Optional[dict]] = mapped_column(JSON)
+
     alerts: Mapped[List["Alert"]] = relationship(
         "Alert", back_populates="cve",
         cascade="all, delete-orphan", passive_deletes=True,
