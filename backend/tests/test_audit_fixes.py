@@ -123,3 +123,39 @@ def test_email_redirect_switch_rewrites_every_graph_send(monkeypatch):
     monkeypatch.setattr(settings, "EMAIL_REDIRECT_TO", "")
     _graph_send_mail("tok", [{"emailAddress": {"address": "client@real.test"}}], [], "Advisory", "<p>x</p>")
     assert sent[1]["message"]["toRecipients"][0]["emailAddress"]["address"] == "client@real.test"
+
+
+async def test_override_available_for_any_pending_alert(admin_client, db):
+    from tests.factories import make_alert, make_client, make_cve
+    from models import db_models as M
+
+    client = await make_client(db)
+    cve = await make_cve(db)
+    cases = [
+        dict(ai_verdict="NOT_MATCHED", match_score=0.97),
+        dict(ai_verdict="MATCHED", match_score=0.74, match_method="ai_screen"),
+        dict(ai_verdict="MATCHED", match_score=0.60, match_method="semantic"),
+        dict(ai_verdict=None, match_score=0.5),
+    ]
+    ids = []
+    for i, kw in enumerate(cases):
+        other = await make_client(db, name=f"C{i}", email=f"c{i}@x.test")
+        ids.append((await make_alert(db, cve, other, **kw)).id)
+    for alert_id in ids:
+        r = await admin_client.post(f"/api/alerts/{alert_id}/override-approve",
+                                    json={"override_reason": "Analyst confirmed asset in scope"})
+        assert r.status_code == 200, r.text
+    db.expunge_all()
+    for alert_id in ids:
+        a = await db.get(M.Alert, alert_id)
+        assert a.status == "approved" and a.overridden_by == "admin" and "[OVERRIDE]" in a.notes
+
+
+async def test_ai_screen_alert_can_be_approved_normally(admin_client, db):
+    from tests.factories import make_alert, make_client, make_cve
+
+    client = await make_client(db)
+    cve = await make_cve(db)
+    a = await make_alert(db, cve, client, ai_verdict="MATCHED", match_score=0.82, match_method="ai_screen")
+    r = await admin_client.patch(f"/api/alerts/{a.id}", json={"status": "approved"})
+    assert r.status_code == 200, r.text

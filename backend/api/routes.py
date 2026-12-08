@@ -5,6 +5,7 @@ import csv
 import io
 import logging
 import os
+import re
 import secrets
 import smtplib
 from datetime import datetime
@@ -69,6 +70,11 @@ _PASSING_VERDICTS = {"MATCHED", "APPROVED"}
 
 def _verdict_passes(verdict: Optional[str]) -> bool:
     return (verdict or "").strip().upper() in _PASSING_VERDICTS
+
+
+# Alerts created by an AI asset check carry the AI confidence as match_score,
+# so the 95% similarity gate doesn't apply to them.
+_SCORE_GATE_EXEMPT = {"ai_asset_match", "ai_screen"}
 
 
 _SEV_RANK = case(
@@ -287,6 +293,88 @@ async def _embed_assets_bg(assets: List[M.ClientAsset]):
         logger.error("Background asset embedding failed: %s", e, exc_info=True)
 
 
+_HEADER_ASSET = {"asset", "assets", "asset name", "asset_name", "assetname", "name", "product",
+                 "products", "product name", "product_name", "software", "hardware", "item"}
+_HEADER_CPE = {"cpe", "cpe string", "cpe_string", "cpe23", "cpe 2.3"}
+
+
+def _split_items(cell: str) -> list[str]:
+    """Split 'A, B (x, y), C' on commas/semicolons that are outside brackets."""
+    items, buf, depth = [], [], 0
+    for ch in cell:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        if ch in ",;\n" and depth == 0:
+            items.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    items.append("".join(buf))
+    return [" ".join(i.split()).strip(" \"'") for i in items if i.strip(" \"'\t\r\n")]
+
+
+def parse_asset_csv(raw: bytes) -> list[dict]:
+    """
+    Parse an asset CSV in any of the common layouts:
+      * a header row with an asset/name/product column (and optional cpe column);
+      * one asset per line, optionally followed by a CPE;
+      * assets as a comma-separated list on one line or in one cell
+        (commas inside brackets, e.g. "ATM (Wincor, Diebold)", are kept);
+      * a grid with several assets per row.
+    Strips a UTF-8 BOM (Excel) and de-duplicates case-insensitively.
+    """
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1", errors="replace")
+    text = text.lstrip("\ufeff")
+    if not text.strip():
+        raise HTTPException(400, "Empty CSV file")
+    try:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t")
+    except csv.Error:
+        dialect = csv.excel
+    table = [r for r in csv.reader(io.StringIO(text), dialect) if any(c.strip() for c in r)]
+    if not table:
+        raise HTTPException(400, "Empty CSV file")
+
+    out: list[dict] = []
+    head = [c.strip().lower() for c in table[0]]
+    asset_idx = next((i for i, h in enumerate(head) if h in _HEADER_ASSET), None)
+    if asset_idx is None:  # e.g. "Asset Name (required)"
+        asset_idx = next((i for i, h in enumerate(head) if re.search(r"\basset", h) and len(h) <= 40), None)
+    cpe_idx = next((i for i, h in enumerate(head) if h in _HEADER_CPE), None)
+
+    if asset_idx is not None:
+        for r in table[1:]:
+            cell = r[asset_idx] if asset_idx < len(r) else ""
+            cpe = (r[cpe_idx].strip() or None) if cpe_idx is not None and cpe_idx < len(r) else None
+            names = _split_items(cell)
+            for n in names:
+                out.append({"asset_name": n, "cpe_string": cpe if len(names) == 1 else None})
+    else:
+        for r in table:
+            cells = [c for c in r if c.strip()]
+            if len(cells) == 2 and cells[1].strip().lower().startswith("cpe:"):
+                out.append({"asset_name": " ".join(cells[0].split()), "cpe_string": cells[1].strip()})
+                continue
+            for c in cells:
+                for n in _split_items(c):
+                    if n.lower().startswith("cpe:"):
+                        continue
+                    out.append({"asset_name": n, "cpe_string": None})
+
+    seen, rows = set(), []
+    for row in out:
+        name = row["asset_name"][:512]
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            rows.append({**row, "asset_name": name})
+    return rows
+
+
 @clients_router.post("/{client_id}/assets/import-csv", response_model=S.CsvImportResult)
 async def import_assets_csv(
     client_id: str,
@@ -308,56 +396,12 @@ async def import_assets_csv(
         raise HTTPException(404, "Client not found")
 
     raw = await file.read()
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        text = raw.decode("latin-1", errors="replace")
-
-    lines = [l.strip() for l in text.splitlines() if l.strip()]
-    if not lines:
-        raise HTTPException(400, "Empty CSV file")
-
-    # Detect whether the first line is a header
-    first_lower = lines[0].lower()
-    has_header = any(kw in first_lower for kw in ("asset", "name", "product", "cpe"))
-
-    rows: list[dict] = []
-
-    if has_header:
-        reader = csv.DictReader(io.StringIO(text))
-        fn_map = {f: f.lower().strip() for f in (reader.fieldnames or [])}
-        asset_key = next(
-            (k for k, v in fn_map.items() if any(w in v for w in ("asset", "name", "product"))),
-            None,
-        )
-        cpe_key = next((k for k, v in fn_map.items() if "cpe" in v), None)
-
-        if not asset_key:
-            raise HTTPException(
-                400,
-                "Could not find an asset name column. "
-                "Expected a header containing 'asset', 'name', or 'product'.",
-            )
-
-        for row in reader:
-            name = (row.get(asset_key) or "").strip()
-            if name:
-                rows.append({
-                    "asset_name": name,
-                    "cpe_string": (row.get(cpe_key) or "").strip() or None if cpe_key else None,
-                })
-    else:
-        for line in lines:
-            parts = next(csv.reader([line]))
-            name = parts[0].strip() if parts else ""
-            cpe = parts[1].strip() if len(parts) > 1 else None
-            if name:
-                rows.append({"asset_name": name, "cpe_string": cpe or None})
+    rows = parse_asset_csv(raw)
 
     if not rows:
         raise HTTPException(400, "No valid asset names found in CSV.")
 
-    existing_names = {a.asset_name.lower() for a in (client.assets or [])} if mode == "merge" else set()
+    existing_names = {a.asset_name.strip().lower() for a in (client.assets or [])} if mode == "merge" else set()
 
     if mode == "replace":
         for asset in list(client.assets or []):
@@ -367,9 +411,11 @@ async def import_assets_csv(
     skipped = 0
 
     for row in rows:
-        if mode == "merge" and row["asset_name"].lower() in existing_names:
+        key = row["asset_name"].lower()
+        if key in existing_names:          # already on the client, or repeated in the file
             skipped += 1
             continue
+        existing_names.add(key)
         asset = M.ClientAsset(
             client_id=client_id,
             asset_name=row["asset_name"],
@@ -1213,7 +1259,7 @@ async def bulk_approve_alerts(
             continue
 
         score = _safe_score(alert.match_score)
-        is_ai_asset_match = getattr(alert, "match_method", "") == "ai_asset_match"
+        is_ai_asset_match = getattr(alert, "match_method", "") in _SCORE_GATE_EXEMPT
         if score < 0.95 and not is_ai_asset_match:
             skipped.append({"id": alert_id, "reason": f"Score {score * 100:.0f}% < 95%"})
             continue
@@ -1441,11 +1487,11 @@ async def action_alert(
     if body.status == "approved":
         # Guardrails checked BEFORE any DB write — a failed approve leaves the alert unchanged.
         score = _safe_score(alert.match_score)
-        is_ai_asset_match = alert.match_method == "ai_asset_match"
+        is_ai_asset_match = alert.match_method in _SCORE_GATE_EXEMPT
         if score < 0.95 and not is_ai_asset_match:
-            raise HTTPException(400, f"Cannot approve: match score is {score * 100:.0f}%. Reports require >= 95% match confidence.")
+            raise HTTPException(400, f"Cannot approve: match score is {score * 100:.0f}%. Reports require >= 95% match confidence. Use Override & Approve with a reason to approve anyway.")
         if not _verdict_passes(alert.ai_verdict):
-            raise HTTPException(400, "Cannot approve: AI verification has not passed. Click 'AI Verify' first and ensure the verdict is MATCHED.")
+            raise HTTPException(400, "Cannot approve: AI verification has not passed. Click 'AI Verify' first, or use Override & Approve with a reason.")
 
         # All guards passed — now write and queue.
         alert.status = "approved"
@@ -1499,11 +1545,8 @@ async def override_approve_alert(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Approve an alert that has a non-positive AI verdict (NOT_MATCHED, UNCERTAIN, ERROR, or blank).
-
-    Bypasses the AI-verdict gate only. Still requires match_score >= 0.80 unless match_method
-    is ai_asset_match (which already has a score-gate exemption everywhere).
-    Requires a non-empty override_reason. Fully audited: overridden_by, overridden_at,
+    Manually approve any pending alert, bypassing the AI-verdict and match-score
+    gates. Requires a non-empty override_reason. Fully audited: overridden_by, overridden_at,
     override_reason are written to the alert row and a note is appended.
     """
     alert = await db.get(M.Alert, alert_id)
@@ -1516,25 +1559,9 @@ async def override_approve_alert(
             f"Cannot override: alert is '{alert.status}' — only pending alerts can be overridden.",
         )
 
-    # Guard: override only valid when AI verdict is non-positive
-    verdict = (alert.ai_verdict or "").upper()
-    # Exact compare: "MATCH" in "NOT_MATCHED" used to block overriding NOT_MATCHED alerts.
-    if _verdict_passes(verdict):
-        raise HTTPException(
-            400,
-            "Override not needed: AI verdict is already positive. Use the normal Approve action.",
-        )
-
-    # Score gate: require >= 80% (ai_asset_match is exempt, consistent with all other approve paths)
+    # Manual override: an analyst can approve any pending alert with a written
+    # reason, whatever the AI verdict or match score. Fully audited below.
     score = _safe_score(alert.match_score)
-    is_ai_asset_match = alert.match_method == "ai_asset_match"
-    if score < 0.80 and not is_ai_asset_match:
-        raise HTTPException(
-            400,
-            f"Cannot override: match score is {score * 100:.0f}%. "
-            f"Overrides require >= 80% match score.",
-        )
-
     now = datetime.utcnow()
     alert.status         = "approved"
     alert.reviewed_at    = now
@@ -1545,7 +1572,7 @@ async def override_approve_alert(
     alert.notes = _append_note(
         alert.notes,
         f"[OVERRIDE] AI verification bypassed by {current_user.username}. "
-        f"Original verdict: {alert.ai_verdict or 'none'}. "
+        f"Original verdict: {alert.ai_verdict or 'none'}, match score {score * 100:.0f}%. "
         f"Reason: {body.override_reason}",
     )
     await db.commit()
@@ -1587,7 +1614,7 @@ async def ai_verify_alert(
 
     score = _safe_score(alert.match_score)
 
-    if score < 0.80 and alert.match_method not in ("manual", "ai_asset_match"):
+    if score < 0.80 and alert.match_method not in ("manual", "ai_asset_match", "ai_screen"):
         raise HTTPException(
             400,
             f"AI verification requires match score >= 80%. Current score is {score * 100:.0f}%.",
