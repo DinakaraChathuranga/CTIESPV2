@@ -5,6 +5,7 @@ import csv
 import io
 import logging
 import os
+import re
 import secrets
 import smtplib
 from datetime import datetime
@@ -292,6 +293,88 @@ async def _embed_assets_bg(assets: List[M.ClientAsset]):
         logger.error("Background asset embedding failed: %s", e, exc_info=True)
 
 
+_HEADER_ASSET = {"asset", "assets", "asset name", "asset_name", "assetname", "name", "product",
+                 "products", "product name", "product_name", "software", "hardware", "item"}
+_HEADER_CPE = {"cpe", "cpe string", "cpe_string", "cpe23", "cpe 2.3"}
+
+
+def _split_items(cell: str) -> list[str]:
+    """Split 'A, B (x, y), C' on commas/semicolons that are outside brackets."""
+    items, buf, depth = [], [], 0
+    for ch in cell:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        if ch in ",;\n" and depth == 0:
+            items.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    items.append("".join(buf))
+    return [" ".join(i.split()).strip(" \"'") for i in items if i.strip(" \"'\t\r\n")]
+
+
+def parse_asset_csv(raw: bytes) -> list[dict]:
+    """
+    Parse an asset CSV in any of the common layouts:
+      * a header row with an asset/name/product column (and optional cpe column);
+      * one asset per line, optionally followed by a CPE;
+      * assets as a comma-separated list on one line or in one cell
+        (commas inside brackets, e.g. "ATM (Wincor, Diebold)", are kept);
+      * a grid with several assets per row.
+    Strips a UTF-8 BOM (Excel) and de-duplicates case-insensitively.
+    """
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1", errors="replace")
+    text = text.lstrip("\ufeff")
+    if not text.strip():
+        raise HTTPException(400, "Empty CSV file")
+    try:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t")
+    except csv.Error:
+        dialect = csv.excel
+    table = [r for r in csv.reader(io.StringIO(text), dialect) if any(c.strip() for c in r)]
+    if not table:
+        raise HTTPException(400, "Empty CSV file")
+
+    out: list[dict] = []
+    head = [c.strip().lower() for c in table[0]]
+    asset_idx = next((i for i, h in enumerate(head) if h in _HEADER_ASSET), None)
+    if asset_idx is None:  # e.g. "Asset Name (required)"
+        asset_idx = next((i for i, h in enumerate(head) if re.search(r"\basset", h) and len(h) <= 40), None)
+    cpe_idx = next((i for i, h in enumerate(head) if h in _HEADER_CPE), None)
+
+    if asset_idx is not None:
+        for r in table[1:]:
+            cell = r[asset_idx] if asset_idx < len(r) else ""
+            cpe = (r[cpe_idx].strip() or None) if cpe_idx is not None and cpe_idx < len(r) else None
+            names = _split_items(cell)
+            for n in names:
+                out.append({"asset_name": n, "cpe_string": cpe if len(names) == 1 else None})
+    else:
+        for r in table:
+            cells = [c for c in r if c.strip()]
+            if len(cells) == 2 and cells[1].strip().lower().startswith("cpe:"):
+                out.append({"asset_name": " ".join(cells[0].split()), "cpe_string": cells[1].strip()})
+                continue
+            for c in cells:
+                for n in _split_items(c):
+                    if n.lower().startswith("cpe:"):
+                        continue
+                    out.append({"asset_name": n, "cpe_string": None})
+
+    seen, rows = set(), []
+    for row in out:
+        name = row["asset_name"][:512]
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            rows.append({**row, "asset_name": name})
+    return rows
+
+
 @clients_router.post("/{client_id}/assets/import-csv", response_model=S.CsvImportResult)
 async def import_assets_csv(
     client_id: str,
@@ -313,56 +396,12 @@ async def import_assets_csv(
         raise HTTPException(404, "Client not found")
 
     raw = await file.read()
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        text = raw.decode("latin-1", errors="replace")
-
-    lines = [l.strip() for l in text.splitlines() if l.strip()]
-    if not lines:
-        raise HTTPException(400, "Empty CSV file")
-
-    # Detect whether the first line is a header
-    first_lower = lines[0].lower()
-    has_header = any(kw in first_lower for kw in ("asset", "name", "product", "cpe"))
-
-    rows: list[dict] = []
-
-    if has_header:
-        reader = csv.DictReader(io.StringIO(text))
-        fn_map = {f: f.lower().strip() for f in (reader.fieldnames or [])}
-        asset_key = next(
-            (k for k, v in fn_map.items() if any(w in v for w in ("asset", "name", "product"))),
-            None,
-        )
-        cpe_key = next((k for k, v in fn_map.items() if "cpe" in v), None)
-
-        if not asset_key:
-            raise HTTPException(
-                400,
-                "Could not find an asset name column. "
-                "Expected a header containing 'asset', 'name', or 'product'.",
-            )
-
-        for row in reader:
-            name = (row.get(asset_key) or "").strip()
-            if name:
-                rows.append({
-                    "asset_name": name,
-                    "cpe_string": (row.get(cpe_key) or "").strip() or None if cpe_key else None,
-                })
-    else:
-        for line in lines:
-            parts = next(csv.reader([line]))
-            name = parts[0].strip() if parts else ""
-            cpe = parts[1].strip() if len(parts) > 1 else None
-            if name:
-                rows.append({"asset_name": name, "cpe_string": cpe or None})
+    rows = parse_asset_csv(raw)
 
     if not rows:
         raise HTTPException(400, "No valid asset names found in CSV.")
 
-    existing_names = {a.asset_name.lower() for a in (client.assets or [])} if mode == "merge" else set()
+    existing_names = {a.asset_name.strip().lower() for a in (client.assets or [])} if mode == "merge" else set()
 
     if mode == "replace":
         for asset in list(client.assets or []):
@@ -372,9 +411,11 @@ async def import_assets_csv(
     skipped = 0
 
     for row in rows:
-        if mode == "merge" and row["asset_name"].lower() in existing_names:
+        key = row["asset_name"].lower()
+        if key in existing_names:          # already on the client, or repeated in the file
             skipped += 1
             continue
+        existing_names.add(key)
         asset = M.ClientAsset(
             client_id=client_id,
             asset_name=row["asset_name"],
