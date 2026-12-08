@@ -21,6 +21,10 @@ app.conf.update(
     enable_utc=True,
     task_acks_late=True,
     worker_prefetch_multiplier=1,
+    # The worker consumes cti_feeds,reports,default. Without this, tasks that
+    # have no explicit route (embed_assets_task, rematch_all_cves_task) went to
+    # Celery's built-in "celery" queue, which nothing consumes, and never ran.
+    task_default_queue="default",
     task_routes={
         "workers.tasks.poll_nvd_task":   {"queue": "cti_feeds"},
         "workers.tasks.poll_cisa_task":  {"queue": "cti_feeds"},
