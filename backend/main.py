@@ -11,6 +11,8 @@ from fastapi.middleware.gzip import GZipMiddleware
 from core.config import settings
 from core.database import init_db
 from api.auth import auth_router
+from api.report_schedules import router as report_schedules_router
+from api.match_exclusions import router as match_exclusions_router
 from api.routes import (
     clients_router, cves_router, alerts_router,
     reports_router, samples_router, system_router, notifications_router,
@@ -85,6 +87,8 @@ app.include_router(reports_router, prefix=PREFIX)
 app.include_router(samples_router, prefix=PREFIX)
 app.include_router(notifications_router,  prefix=PREFIX)
 app.include_router(patch_tuesday_router,  prefix=PREFIX)
+app.include_router(report_schedules_router, prefix=PREFIX)
+app.include_router(match_exclusions_router, prefix=PREFIX)
 app.include_router(system_router,         prefix=PREFIX)
 
 # NOTE: generated advisories used to be served unauthenticated from

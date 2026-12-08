@@ -28,6 +28,7 @@ from models import schemas as S
 from services.ingestion.normalizer import NormalizedCVE, upsert_cves
 from services.reporting.rag_store import add_sample_report
 from workers.tasks import (
+    ai_screen_cves_task,
     embed_assets_task,
     generate_report_task,
     poll_cisa_task,
@@ -2734,6 +2735,51 @@ async def backfill_affected_products(
 
     logger.info("[Backfill] affected_products: updated=%d skipped=%d total=%d", updated, skipped, len(ids_to_process))
     return {"updated": updated, "skipped": skipped, "total": len(ids_to_process)}
+
+
+@system_router.get("/ai-screen/status")
+async def ai_screen_status(
+    _: M.User = Depends(require_reader),
+    db: AsyncSession = Depends(get_db),
+):
+    """Scheduled AI screening: settings, queue size and the last runs."""
+    from datetime import timedelta
+
+    since = datetime.utcnow() - timedelta(days=settings.AI_SCREEN_LOOKBACK_DAYS)
+    pending = await db.scalar(
+        select(func.count(M.CVE.id)).where(
+            M.CVE.ai_screened_at.is_(None),
+            M.CVE.ai_screen_attempts < settings.AI_SCREEN_MAX_ATTEMPTS,
+            M.CVE.date_added >= since,
+        )
+    ) or 0
+    runs = (await db.execute(
+        select(M.PollLog).where(M.PollLog.source == "ai_screen").order_by(desc(M.PollLog.run_at)).limit(10)
+    )).scalars().all()
+    return {
+        "enabled": settings.AI_SCREEN_ENABLED,
+        "provider": settings.AI_SCREEN_PROVIDER,
+        "model": settings.AI_SCREEN_MODEL if settings.AI_SCREEN_PROVIDER.lower() != "azure"
+                 else (settings.AI_SCREEN_AZURE_DEPLOYMENT or settings.AZURE_OPENAI_DEPLOYMENT),
+        "interval_hours": settings.AI_SCREEN_INTERVAL_HOURS,
+        "lookback_days": settings.AI_SCREEN_LOOKBACK_DAYS,
+        "pending_cves": pending,
+        "runs": [
+            {
+                "run_at": r.run_at.isoformat() + "Z" if r.run_at else None,
+                "cves_screened": r.new_cves, "alerts_created": r.new_alerts,
+                "duration_seconds": r.duration_seconds, "error": r.error,
+            }
+            for r in runs
+        ],
+    }
+
+
+@system_router.post("/ai-screen/run")
+async def ai_screen_run_now(_: M.User = Depends(require_admin)):
+    """Queue a screening run now (same job the 3-hourly schedule runs)."""
+    task = ai_screen_cves_task.delay(force=True)
+    return {"status": "queued", "task_id": task.id}
 
 
 async def _last_poll_time(db: AsyncSession, source: str):
