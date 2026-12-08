@@ -51,6 +51,23 @@ class Settings(BaseSettings):
     OPENAI_MODEL: str = "gpt-4o"
     MAX_REPORT_TOKENS: int = 4096
 
+    # ── Scheduled AI screening of new CVEs against client assets ─────────────
+    # Every AI_SCREEN_INTERVAL_HOURS, CVEs ingested in the last
+    # AI_SCREEN_LOOKBACK_DAYS that have not been screened yet are sent, in
+    # batches, to a low-cost model together with the client asset list.
+    AI_SCREEN_ENABLED: bool = True
+    AI_SCREEN_MODEL: str = "gpt-6-luna"           # cheapest current OpenAI text model
+    AI_SCREEN_REASONING_EFFORT: str = "low"       # "" to omit (non-reasoning models)
+    AI_SCREEN_FALLBACK_MODEL: str = ""            # tried if AI_SCREEN_MODEL is rejected; "" = OPENAI_MODEL
+    AI_SCREEN_INTERVAL_HOURS: int = 3
+    AI_SCREEN_LOOKBACK_DAYS: int = 3              # don't screen the historic backlog
+    AI_SCREEN_MAX_CVES_PER_RUN: int = 200         # cost cap per run
+    AI_SCREEN_CVES_PER_CALL: int = 10
+    AI_SCREEN_ASSETS_PER_CALL: int = 300
+    AI_SCREEN_MAX_ATTEMPTS: int = 3
+    AI_SCREEN_MIN_CONFIDENCE: float = 0.7         # to label/create alerts from a MATCHED verdict
+    AI_SCREEN_CREATE_ALERTS: bool = True          # create pending alerts the matcher missed
+
     # ── Embedding model ───────────────────────────────────────────────────────
     # all-mpnet-base-v2: 768-dim, CPU-friendly, strong technical language understanding
     EMBEDDING_MODEL: str = "all-mpnet-base-v2"

@@ -1,0 +1,238 @@
+import json
+import re
+from datetime import datetime, timedelta
+
+import pytest
+from sqlalchemy import select
+
+from core.config import settings
+from models import db_models as M
+from services.matching import ai_screen
+from tests.factories import make_alert, make_client, make_cve
+
+
+class FakeLLM:
+    """Answers based on a {cve_id: {asset_name: (verdict, conf)}} table."""
+
+    def __init__(self, table, fail=False):
+        self.table, self.fail, self.calls = table, fail, []
+
+    async def __call__(self, system, user):
+        self.calls.append(user)
+        if self.fail:
+            raise RuntimeError("quota exceeded")
+        inventory = {}
+        for line in user.split("CVEs:")[0].splitlines():
+            if line.startswith("A") and ": " in line:
+                k, v = line.split(": ", 1)
+                inventory[v.strip()] = k.strip()
+        results = []
+        for cve_id in re.findall(r"^- (CVE-[\d-]+)$", user, flags=re.M):
+            hits = self.table.get(cve_id, {})
+            matches = [
+                {"asset": inventory[name], "verdict": v, "confidence": c, "reason": f"{name} affected"}
+                for name, (v, c) in hits.items() if name in inventory
+            ]
+            results.append({"cve": cve_id, "matches": matches})
+        return json.dumps({"results": results}), "fake-model", {"prompt_tokens": 100, "completion_tokens": 10}
+
+
+@pytest.fixture(autouse=True)
+def _cfg(monkeypatch):
+    monkeypatch.setattr(settings, "AI_SCREEN_CREATE_ALERTS", True)
+    monkeypatch.setattr(settings, "AI_SCREEN_LOOKBACK_DAYS", 3)
+    monkeypatch.setattr(settings, "AI_SCREEN_MIN_CONFIDENCE", 0.7)
+    monkeypatch.setattr(settings, "AI_SCREEN_CVES_PER_CALL", 10)
+    monkeypatch.setattr(settings, "AI_SCREEN_ASSETS_PER_CALL", 300)
+
+
+async def test_screens_new_cves_and_creates_missed_alert(db):
+    acme = await make_client(db, name="Acme", assets=("FortiOS 7.2", "Exchange Server"))
+    beta = await make_client(db, name="Beta", email="b@b.test", assets=("fortios 7.2",))  # same asset, other case
+    cve = await make_cve(db, cve_ids="CVE-2026-1111")
+    llm = FakeLLM({"CVE-2026-1111": {"FortiOS 7.2": ("MATCHED", 0.92)}})
+
+    stats = await ai_screen.screen_new_cves(db, llm=llm)
+
+    assert stats["screened"] == 1 and stats["alerts_created"] == 2
+    assert len(llm.calls) == 1
+    assert llm.calls[0].count("FortiOS 7.2") + llm.calls[0].count("fortios 7.2") == 1  # deduplicated
+    db.expunge_all()
+    fresh = await db.get(M.CVE, cve.id)
+    assert fresh.ai_screened_at is not None and fresh.ai_screen_model == "fake-model"
+    assert fresh.ai_screen_result["matches"][0]["asset_name"].lower() == "fortios 7.2"
+    alerts = (await db.execute(select(M.Alert))).scalars().all()
+    assert {a.client_id for a in alerts} == {acme.id, beta.id}
+    assert all(a.status == "pending" and a.match_method == "ai_screen" and a.ai_verdict == "MATCHED" for a in alerts)
+
+
+async def test_idempotent_second_run_does_nothing(db):
+    await make_client(db)
+    await make_cve(db, cve_ids="CVE-2026-2222")
+    llm = FakeLLM({"CVE-2026-2222": {"FortiOS": ("MATCHED", 0.9)}})
+    await ai_screen.screen_new_cves(db, llm=llm)
+    stats = await ai_screen.screen_new_cves(db, llm=llm)
+    assert stats["cves"] == 0 and len(llm.calls) == 1
+    assert len((await db.execute(select(M.Alert))).scalars().all()) == 1
+
+
+async def test_labels_existing_alerts_without_overwriting_manual(db):
+    acme = await make_client(db, name="Acme", assets=("FortiOS",))
+    beta = await make_client(db, name="Beta", email="b@b.test", assets=("Exchange Server",))
+    gamma = await make_client(db, name="Gamma", email="g@g.test", assets=("Exchange Server",))
+    cve = await make_cve(db, cve_ids="CVE-2026-3333")
+    a_acme = await make_alert(db, cve, acme)
+    a_beta = await make_alert(db, cve, beta)                            # engine false positive
+    a_gamma = await make_alert(db, cve, gamma, ai_verdict="MATCHED", ai_verified_by="analyst")
+    llm = FakeLLM({"CVE-2026-3333": {"FortiOS": ("MATCHED", 0.95)}})
+
+    stats = await ai_screen.screen_new_cves(db, llm=llm)
+    assert stats["alerts_labelled"] == 2 and stats["alerts_created"] == 0
+    db.expunge_all()
+    assert (await db.get(M.Alert, a_acme.id)).ai_verdict == "MATCHED"
+    b = await db.get(M.Alert, a_beta.id)
+    assert b.ai_verdict == "NOT_MATCHED" and b.ai_verified_by == "ai-screen" and b.status == "pending"
+    g = await db.get(M.Alert, a_gamma.id)
+    assert g.ai_verdict == "MATCHED" and g.ai_verified_by == "analyst"
+
+
+async def test_low_confidence_and_uncertain_do_not_create_alerts(db):
+    await make_client(db, assets=("FortiOS", "FortiGate"))
+    await make_cve(db, cve_ids="CVE-2026-4444")
+    llm = FakeLLM({"CVE-2026-4444": {"FortiOS": ("MATCHED", 0.4), "FortiGate": ("UNCERTAIN", 0.9)}})
+    stats = await ai_screen.screen_new_cves(db, llm=llm)
+    assert stats["screened"] == 1 and stats["alerts_created"] == 0
+
+
+async def test_create_alerts_can_be_disabled(db, monkeypatch):
+    monkeypatch.setattr(settings, "AI_SCREEN_CREATE_ALERTS", False)
+    await make_client(db)
+    await make_cve(db, cve_ids="CVE-2026-5555")
+    stats = await ai_screen.screen_new_cves(db, llm=FakeLLM({"CVE-2026-5555": {"FortiOS": ("MATCHED", 0.9)}}))
+    assert stats["screened"] == 1 and stats["alerts_created"] == 0
+
+
+async def test_failure_counts_attempts_and_stops_after_max(db, monkeypatch):
+    monkeypatch.setattr(settings, "AI_SCREEN_MAX_ATTEMPTS", 2)
+    await make_client(db)
+    cve = await make_cve(db, cve_ids="CVE-2026-6666")
+    bad = FakeLLM({}, fail=True)
+    for _ in range(3):
+        await ai_screen.screen_new_cves(db, llm=bad)
+    assert len(bad.calls) == 2  # third run skips: attempts exhausted
+    db.expunge_all()
+    fresh = await db.get(M.CVE, cve.id)
+    assert fresh.ai_screened_at is None and fresh.ai_screen_attempts == 2
+
+
+async def test_old_cves_are_not_screened(db):
+    await make_client(db)
+    await make_cve(db, cve_ids="CVE-2020-0001", date_added=datetime.utcnow() - timedelta(days=10))
+    llm = FakeLLM({})
+    stats = await ai_screen.screen_new_cves(db, llm=llm)
+    assert stats["cves"] == 0 and llm.calls == []
+
+
+async def test_batching_cves_and_asset_chunks(db, monkeypatch):
+    monkeypatch.setattr(settings, "AI_SCREEN_CVES_PER_CALL", 2)
+    monkeypatch.setattr(settings, "AI_SCREEN_ASSETS_PER_CALL", 2)
+    await make_client(db, assets=("A one", "B two", "C three"))
+    for n in range(5):
+        await make_cve(db, cve_ids=f"CVE-2026-700{n}")
+    llm = FakeLLM({"CVE-2026-7004": {"C three": ("MATCHED", 0.9)}})
+    stats = await ai_screen.screen_new_cves(db, llm=llm)
+    # 3 CVE batches x 2 asset chunks
+    assert len(llm.calls) == 6 and stats["screened"] == 5 and stats["alerts_created"] == 1
+
+
+async def test_excluded_assets_are_not_sent(db):
+    c = await make_client(db, assets=())
+    db.add(M.ClientAsset(client_id=c.id, asset_name="Secret Legacy App", excluded=True))
+    db.add(M.ClientAsset(client_id=c.id, asset_name="FortiOS"))
+    await db.commit()
+    await make_cve(db, cve_ids="CVE-2026-8888")
+    llm = FakeLLM({})
+    await ai_screen.screen_new_cves(db, llm=llm)
+    assert "Secret Legacy App" not in llm.calls[0] and "FortiOS" in llm.calls[0]
+
+
+def test_parse_response_ignores_unknown_assets_and_cves():
+    raw = json.dumps({"results": [
+        {"cve": "cve-2026-1", "matches": [
+            {"asset": "A1", "verdict": "MATCHED", "confidence": 2},
+            {"asset": "A99", "verdict": "MATCHED", "confidence": 0.9},
+            {"asset": "A2", "verdict": "NOT_MATCHED", "confidence": 0.9},
+        ]},
+        {"cve": "CVE-9999-0", "matches": []},
+    ]})
+    out = ai_screen.parse_response(raw, ["CVE-2026-1"], {"A1", "A2"})
+    assert out == {"CVE-2026-1": [{"asset": "A1", "verdict": "MATCHED", "confidence": 1.0, "reason": ""}]}
+    with pytest.raises(Exception):
+        ai_screen.parse_response("not json", ["CVE-2026-1"], {"A1"})
+
+
+async def test_status_and_run_endpoints(admin_client, reader_client, _no_celery):
+    r = await reader_client.get("/api/system/ai-screen/status")
+    assert r.status_code == 200 and r.json()["interval_hours"] == settings.AI_SCREEN_INTERVAL_HOURS
+    assert (await reader_client.post("/api/system/ai-screen/run")).status_code == 403
+    assert (await admin_client.post("/api/system/ai-screen/run")).status_code == 200
+    assert _no_celery[-1][0] == "ai_screen_cves_task"
+
+
+def test_beat_runs_every_three_hours():
+    from workers.celery_app import app
+    entry = app.conf.beat_schedule["ai-screen-new-cves"]
+    assert entry["task"] == "workers.tasks.ai_screen_cves_task"
+    assert entry["schedule"].hour == {0, 3, 6, 9, 12, 15, 18, 21}
+
+
+async def test_cve_missing_from_answer_is_retried_later(db):
+    await make_client(db)
+    a = await make_cve(db, cve_ids="CVE-2026-9001")
+    b = await make_cve(db, cve_ids="CVE-2026-9002")
+
+    async def partial(system, user):
+        return json.dumps({"results": [{"cve": "CVE-2026-9001", "matches": []}]}), "m", {}
+
+    stats = await ai_screen.screen_new_cves(db, llm=partial)
+    assert stats["screened"] == 1 and stats["failed"] == 1
+    db.expunge_all()
+    assert (await db.get(M.CVE, a.id)).ai_screened_at is not None
+    fresh_b = await db.get(M.CVE, b.id)
+    assert fresh_b.ai_screened_at is None and fresh_b.ai_screen_attempts == 1
+
+
+async def test_openai_call_uses_cheap_model_and_falls_back(monkeypatch):
+    import httpx
+    import openai
+
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(settings, "AI_SCREEN_MODEL", "cheap-model")
+    monkeypatch.setattr(settings, "AI_SCREEN_REASONING_EFFORT", "low")
+    monkeypatch.setattr(settings, "AI_SCREEN_FALLBACK_MODEL", "fallback-model")
+    seen = []
+
+    class Msg: content = '{"results": []}'
+    class Choice: message = Msg()
+    class Resp:
+        choices = [Choice()]
+        usage = None
+        def __init__(self, model): self.model = model
+
+    class Completions:
+        async def create(self, **kw):
+            seen.append(kw)
+            if kw["model"] == "cheap-model":
+                req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+                raise openai.NotFoundError("model not found", response=httpx.Response(404, request=req), body=None)
+            return Resp(kw["model"])
+
+    class FakeClient:
+        def __init__(self, **kw):
+            self.chat = type("C", (), {"completions": Completions()})()
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", FakeClient)
+    raw, model, _ = await ai_screen.openai_json_call("s", "u")
+    assert model == "fallback-model" and raw == '{"results": []}'
+    assert seen[0]["reasoning_effort"] == "low" and "temperature" not in seen[0]
+    assert "reasoning_effort" not in seen[1]

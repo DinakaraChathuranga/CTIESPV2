@@ -178,6 +178,9 @@ class CVEOut(BaseModel):
     source: str
     published_at: Optional[datetime]
     date_added: datetime
+    ai_screened_at: Optional[datetime] = None
+    ai_screen_model: Optional[str] = None
+    ai_screen_result: Optional[dict] = None
 
     class Config:
         from_attributes = True
