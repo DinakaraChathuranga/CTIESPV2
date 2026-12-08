@@ -71,6 +71,8 @@ export function MatchExclusions({ toast, isAdmin }) {
           A CVE is skipped when its affected products, CPE vendor/product or title contain a keyword
           (whole word, not case-sensitive). Client assets whose name contains a keyword are left out of
           automatic matching too. Existing alerts are not changed. Changes apply within a minute.
+          Microsoft and Windows products are already left out of the scheduled AI check by the built-in
+          guardrail, so add them here only if you want them out of local matching too.
         </div>
         {isAdmin ? (
           <>

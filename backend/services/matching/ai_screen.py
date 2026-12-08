@@ -17,8 +17,9 @@ Effects on alerts (never approves, rejects or emails anything):
     (match_method="ai_screen") when AI_SCREEN_CREATE_ALERTS is on.
 
 Cost control (about 200 prompt tokens per CVE instead of ~2,000):
-  * CVEs matching a match-exclusion keyword (Microsoft etc.) are skipped
-    with no AI call, and excluded assets are never sent;
+  * CVEs matching a match-exclusion keyword, or the Microsoft guardrail
+    (AI_SCREEN_SKIP_MICROSOFT), are skipped with no AI call, and matching
+    assets are never sent;
   * each CVE is sent with only its own candidate assets: assets sharing a
     product/vendor word or vendor family with the CVE, plus the nearest
     assets by embedding similarity (capped at AI_SCREEN_MAX_CANDIDATES);
@@ -45,6 +46,10 @@ from models import db_models as M
 logger = logging.getLogger(__name__)
 
 SCREENER = "ai-screen"
+
+# Same products the auto-pipeline guardrail holds for manual review, widened
+# to all Microsoft products. Skipped by the scheduled AI check only.
+MICROSOFT_GUARDRAIL = ["microsoft", "windows", "win32", "win64", "win10", "win11", "ms office"]
 
 SYSTEM_PROMPT = """You are a vulnerability analyst for a managed SOC. For each CVE decide which of its candidate client assets it affects.
 Rules:
@@ -340,7 +345,7 @@ async def select_pending_cves(db: AsyncSession, now: datetime, limit: int) -> Li
 
 async def screen_new_cves(db: AsyncSession, llm: Optional[LLMCall] = None,
                           now: Optional[datetime] = None) -> dict:
-    from services.matching.exclusions import load_exclusions
+    from services.matching.exclusions import ExclusionSet, load_exclusions
 
     llm = llm or openai_json_call
     now = now or datetime.utcnow()
@@ -354,6 +359,8 @@ async def screen_new_cves(db: AsyncSession, llm: Optional[LLMCall] = None,
         return stats
 
     exclusions = await load_exclusions(db, use_cache=False)
+    if settings.AI_SCREEN_SKIP_MICROSOFT:
+        exclusions = ExclusionSet(exclusions.keywords + MICROSOFT_GUARDRAIL)
     assets = await load_asset_catalog(db, exclusions)
     asset_by_key = {a.key: a for a in assets}
     model_used = (settings.AI_SCREEN_AZURE_DEPLOYMENT or settings.AZURE_OPENAI_DEPLOYMENT

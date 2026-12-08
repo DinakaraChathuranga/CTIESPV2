@@ -81,6 +81,10 @@ class Settings(BaseSettings):
     AI_SCREEN_MAX_CANDIDATES: int = 15
     AI_SCREEN_SEMANTIC_CANDIDATES: int = 5        # nearest assets by embedding added per CVE (0 = off)
     AI_SCREEN_SEMANTIC_MIN_SIM: float = 0.45
+    # Microsoft guardrail for the scheduled AI check only: Microsoft/Windows
+    # CVEs and Microsoft assets are not sent (Patch Tuesday covers them).
+    # Local matching and alerts are not affected.
+    AI_SCREEN_SKIP_MICROSOFT: bool = True
     AI_SCREEN_ASSETS_PER_CALL: int = 0            # deprecated, ignored (kept so old .env files still load)
     AI_SCREEN_MAX_ATTEMPTS: int = 3
     AI_SCREEN_MIN_CONFIDENCE: float = 0.7         # to label/create alerts from a MATCHED verdict

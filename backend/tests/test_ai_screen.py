@@ -338,3 +338,26 @@ async def test_azure_provider_uses_deployment(monkeypatch):
     _, model, _ = await ai_screen.openai_json_call("s", "u")
     assert model == "cheap-deploy" and seen[0]["model"] == "cheap-deploy"
     assert "reasoning_effort" not in seen[0] and init[0]["azure_endpoint"].startswith("https://")
+
+
+async def test_microsoft_guardrail_applies_to_ai_check_only(db, monkeypatch):
+    from services.matching.engine import match_cve_to_clients
+
+    await make_client(db, assets=("Microsoft Exchange Server", "FortiOS"))
+    ms = await make_cve(db, cve_ids="CVE-2026-7500", affected_products=[],
+                        cpe_strings=["cpe:2.3:a:microsoft:exchange_server:2019:*:*:*:*:*:*:*"])
+    await make_cve(db, cve_ids="CVE-2026-7501")
+    llm = FakeLLM({})
+    stats = await ai_screen.screen_new_cves(db, llm=llm)
+    assert stats["excluded"] == 1 and "Exchange" not in llm.calls[0]
+    # Local matching still matches the Microsoft CVE: no global exclusion.
+    assert (await match_cve_to_clients(ms, db))[0].matched_assets == ["Microsoft Exchange Server"]
+
+
+async def test_microsoft_guardrail_can_be_switched_off(db, monkeypatch):
+    monkeypatch.setattr(settings, "AI_SCREEN_SKIP_MICROSOFT", False)
+    await make_client(db, assets=("Microsoft Exchange Server",))
+    await make_cve(db, cve_ids="CVE-2026-7600", affected_products=["Microsoft Exchange Server"])
+    llm = FakeLLM({})
+    stats = await ai_screen.screen_new_cves(db, llm=llm)
+    assert stats["excluded"] == 0 and "Exchange" in llm.calls[0]
