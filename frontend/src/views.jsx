@@ -89,13 +89,6 @@ function AIStatus({ alert, compact }) {
   );
 }
 
-// Returns true when the AI verdict is MATCHED or APPROVED — normal approve applies.
-// Override button is shown only when this returns false.
-function isVerdictPositive(verdict) {
-  if (!verdict) return false;
-  const v = verdict.toUpperCase();
-  return v.includes('MATCH') || v.includes('APPROVE');
-}
 
 // ── Override & Approve modal ───────────────────────────────────────────────────
 function OverrideApproveModal({ alert, onClose, toast, reload }) {
@@ -124,7 +117,7 @@ function OverrideApproveModal({ alert, onClose, toast, reload }) {
       <div style={{ background: '#451a03', border: `1px solid ${T.orange}`, borderRadius: 8, padding: '12px 16px', marginBottom: 20, display: 'flex', gap: 10, alignItems: 'flex-start' }}>
         <span style={{ fontSize: 18, flexShrink: 0 }}>⚠</span>
         <div>
-          <div style={{ fontFamily: T.head, fontWeight: 700, color: T.orange, fontSize: 14, marginBottom: 4 }}>Override &amp; Approve — Bypass AI Verification</div>
+          <div style={{ fontFamily: T.head, fontWeight: 700, color: T.orange, fontSize: 14, marginBottom: 4 }}>Override &amp; Approve — Manual Analyst Decision</div>
           <div style={{ fontFamily: T.head, fontSize: 12, color: '#fdba74', lineHeight: 1.6 }}>
             The AI verdict for this alert is <strong style={{ color: T.orange }}>{alert.ai_verdict || 'not checked'}</strong>.
             Approving will bypass AI verification and queue a report to the client.
@@ -164,7 +157,7 @@ function OverrideApproveModal({ alert, onClose, toast, reload }) {
       {/* Acknowledgement */}
       <div style={{ background: '#1c0a00', border: `1px solid ${T.orange}44`, borderRadius: 6, padding: '10px 14px', marginBottom: 20 }}>
         <span style={{ fontFamily: T.head, fontSize: 12, color: '#fdba74', lineHeight: 1.6 }}>
-          I understand this bypasses AI verification and I accept responsibility for this override.
+          I understand this bypasses the AI verification and match-score checks and I accept responsibility for this override.
         </span>
       </div>
 
@@ -1125,7 +1118,7 @@ function CVEDetailModal({ alert, onClose, toast, reload }) {
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           {alert.status === 'pending' && (alert.match_score || 0) >= 0.8 && <Btn variant="blue" onClick={verify} loading={working}>AI Verify</Btn>}
           {alert.status === 'pending' && <><Btn variant="success" onClick={approve} loading={working}>Approve</Btn><Btn variant="danger" onClick={reject} loading={working}>Reject</Btn></>}
-          {alert.status === 'pending' && !isVerdictPositive(alert.ai_verdict) && (
+          {alert.status === 'pending' && (
             <Btn variant="orange" onClick={() => setShowOverride(true)} loading={working}>Override &amp; Approve</Btn>
           )}
           {alert.status === 'rejected' && <Btn variant="orange" onClick={restore} loading={working}>Restore</Btn>}
@@ -1179,7 +1172,7 @@ function AlertRow({ alert, toast, reload, selected, onToggle }) {
             <Btn sm onClick={() => setShowModal(true)}>Details</Btn>
             {alert.status === 'pending' && (alert.match_score || 0) >= 0.8 && <Btn sm variant="blue" onClick={verify} loading={working}>AI Verify</Btn>}
             {alert.status === 'pending' && <><Btn sm variant="success" onClick={approve} loading={working}>Approve</Btn><Btn sm variant="danger" onClick={reject} loading={working}>Reject</Btn></>}
-            {alert.status === 'pending' && !isVerdictPositive(alert.ai_verdict) && (
+            {alert.status === 'pending' && (
               <Btn sm variant="orange" onClick={() => setShowOverride(true)} loading={working}>Override</Btn>
             )}
             {alert.status === 'rejected' && <Btn sm variant="orange" onClick={restore} loading={working}>Restore</Btn>}
@@ -1291,7 +1284,7 @@ function GroupClientCard({ alert, toast, reload }) {
               <Btn sm variant="danger" onClick={doReject} loading={working}>Reject</Btn>
             </>
           )}
-          {alert.status === 'pending' && !isVerdictPositive(alert.ai_verdict) && (
+          {alert.status === 'pending' && (
             <Btn sm variant="orange" onClick={() => setShowOverride(true)} loading={working}>Override</Btn>
           )}
         </div>
