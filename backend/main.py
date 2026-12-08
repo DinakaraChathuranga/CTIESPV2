@@ -7,7 +7,6 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.staticfiles import StaticFiles
 
 from core.config import settings
 from core.database import init_db
@@ -88,8 +87,10 @@ app.include_router(notifications_router,  prefix=PREFIX)
 app.include_router(patch_tuesday_router,  prefix=PREFIX)
 app.include_router(system_router,         prefix=PREFIX)
 
+# NOTE: generated advisories used to be served unauthenticated from
+# /files/reports/<name>.docx. The frontend downloads through the authenticated
+# /api/reports/{id}/pdf route, so the public mount has been removed.
 os.makedirs(settings.REPORT_OUTPUT_DIR, exist_ok=True)
-app.mount("/files/reports", StaticFiles(directory=settings.REPORT_OUTPUT_DIR), name="reports")
 
 
 @app.get("/")

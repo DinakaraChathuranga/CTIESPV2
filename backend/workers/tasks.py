@@ -101,15 +101,13 @@ async def _run_feed_poll(source: str, poll_fn):
 
                 # Collect high-confidence alerts for auto-pipeline
                 if new_alerts_total > 0:
-                    from datetime import timedelta
                     from models.db_models import Alert
-                    cutoff = datetime.utcnow() - timedelta(seconds=60)
                     hc = await db.execute(
                         select(Alert)
                         .where(
+                            Alert.batch_id == batch_id,
                             Alert.match_score >= 0.95,
                             Alert.status == "pending",
-                            Alert.created_at >= cutoff,
                         )
                         .limit(100)
                     )
@@ -564,6 +562,15 @@ def auto_process_alert_task(self, alert_id: str):
             verdict = (verif.get("verdict") or "").upper()
             logger.info(f"[AutoPipeline] AI verdict: {verdict} for {alert_id}")
 
+            # An API failure (quota, outage, bad key) is not a verdict: leave the
+            # alert pending for an analyst instead of auto-rejecting it.
+            if verif.get("error") or verdict == "ERROR":
+                marker = f"[Auto-pipeline] AI verification failed, left pending: {verif.get('reason') or verif.get('error')}"
+                alert.notes = (alert.notes + "\n" if alert.notes else "") + marker[:500]
+                await db.commit()
+                logger.warning(f"[AutoPipeline] Verification error for {alert_id}; alert left pending")
+                return
+
             for field, value in {
                 "ai_verdict": verdict,
                 "ai_confidence": verif.get("confidence"),
@@ -576,7 +583,7 @@ def auto_process_alert_task(self, alert_id: str):
                 if hasattr(alert, field):
                     setattr(alert, field, value)
 
-            if verdict not in ["APPROVE", "APPROVED", "MATCH", "MATCHED"]:
+            if verdict not in ("APPROVED", "MATCHED"):
                 alert.status = "rejected"
                 await db.commit()
                 logger.info(f"[AutoPipeline] Alert {alert_id} not approved, stopping")
@@ -635,6 +642,7 @@ def auto_process_alert_task(self, alert_id: str):
                 try:
                     _send_report_email(report_obj)
                     report_obj.status = "sent"
+                    report_obj.sent_at = datetime.utcnow()
                     await db.commit()
                     logger.info(f"[AutoPipeline] Email sent: {alert_number} → {client.email}")
                 except Exception as e:
