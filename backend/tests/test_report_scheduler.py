@@ -303,3 +303,16 @@ async def test_patch_tuesday_bulletins_are_included(db):
     rows = await svc.collect_rows(db, content="sent_reports", period_start=now - timedelta(days=7), period_end=now)
     assert [r["title"] for r in rows if r["advisory_number"] == "Patch Tuesday bulletin"] == ["December Patch Tuesday"]
     assert len(rows) == 3
+
+
+def test_email_sender_honours_redirect(monkeypatch):
+    import services.email_sender as es
+    from core.config import settings
+
+    captured = []
+    monkeypatch.setattr(settings, "EMAIL_REDIRECT_TO", "tester@example.com")
+    monkeypatch.setattr(es, "graph_configured", lambda: True)
+    monkeypatch.setattr(es, "_send_graph", lambda to, cc, subject, html, att: captured.append((to, cc, subject)))
+    es.send_email(["client@real.test"], "Weekly", "<p/>", cc=["boss@real.test"])
+    to, cc, subject = captured[0]
+    assert to == ["tester@example.com"] and cc == [] and "client@real.test" in subject
