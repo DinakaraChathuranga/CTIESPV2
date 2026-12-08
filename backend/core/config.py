@@ -20,12 +20,17 @@ class Settings(BaseSettings):
     @classmethod
     def warn_default_secret(cls, v):
         import logging
-        if v == "change-this-to-a-random-secret-in-production":
+        import secrets
+        if not v or v == "change-this-to-a-random-secret-in-production":
+            # The default secret is public (it's in this repo), so anyone could
+            # forge an admin token with it. Use a random per-process secret
+            # instead: users are logged out on restart until JWT_SECRET is set.
             logging.getLogger(__name__).warning(
-                "SECURITY WARNING: JWT_SECRET is using the default value. "
-                "Set a strong random secret in your .env file before going to production. "
+                "SECURITY WARNING: JWT_SECRET is not set. Using a random secret for this process; "
+                "sessions will not survive a restart. Set JWT_SECRET in .env. "
                 "Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\""
             )
+            return secrets.token_hex(32)
         return v
 
     # ── Database ──────────────────────────────────────────────────────────────
@@ -52,6 +57,38 @@ class Settings(BaseSettings):
     AZURE_OPENAI_API_VERSION: str = "2024-12-01-preview"
     AZURE_OPENAI_DEPLOYMENT:  str = "gpt-4o-CTI"
     AI_ASSET_MATCH_CAP:       int = 30
+    # Per-CVE borderline matching via Azure (see workers.tasks). Off by default.
+    AI_BORDERLINE_ENABLED:    bool = False
+
+    # ── Scheduled AI screening of new CVEs against client assets ─────────────
+    # Every AI_SCREEN_INTERVAL_HOURS, CVEs ingested in the last
+    # AI_SCREEN_LOOKBACK_DAYS that have not been screened yet are sent, in
+    # batches, to a low-cost model together with the client asset list.
+    AI_SCREEN_ENABLED: bool = True
+    # "openai" = api.openai.com with OPENAI_API_KEY; "azure" = your Azure OpenAI
+    # resource with AZURE_OPENAI_* and AI_SCREEN_AZURE_DEPLOYMENT
+    AI_SCREEN_PROVIDER: str = "openai"
+    AI_SCREEN_AZURE_DEPLOYMENT: str = ""          # "" = AZURE_OPENAI_DEPLOYMENT
+    AI_SCREEN_MODEL: str = "gpt-6-luna"           # cheapest current OpenAI text model
+    AI_SCREEN_REASONING_EFFORT: str = "low"       # "" to omit (non-reasoning models)
+    AI_SCREEN_FALLBACK_MODEL: str = ""            # tried if AI_SCREEN_MODEL is rejected; "" = OPENAI_MODEL
+    AI_SCREEN_INTERVAL_HOURS: int = 3
+    AI_SCREEN_LOOKBACK_DAYS: int = 3              # don't screen the historic backlog
+    AI_SCREEN_MAX_CVES_PER_RUN: int = 200         # cost cap per run
+    AI_SCREEN_CVES_PER_CALL: int = 20
+    # Each CVE is sent only with its candidate assets (shared product/vendor
+    # word, same vendor family, or nearest by embedding), not the whole inventory.
+    AI_SCREEN_MAX_CANDIDATES: int = 15
+    AI_SCREEN_SEMANTIC_CANDIDATES: int = 5        # nearest assets by embedding added per CVE (0 = off)
+    AI_SCREEN_SEMANTIC_MIN_SIM: float = 0.45
+    # Microsoft guardrail for the scheduled AI check only: Microsoft/Windows
+    # CVEs and Microsoft assets are not sent (Patch Tuesday covers them).
+    # Local matching and alerts are not affected.
+    AI_SCREEN_SKIP_MICROSOFT: bool = True
+    AI_SCREEN_ASSETS_PER_CALL: int = 0            # deprecated, ignored (kept so old .env files still load)
+    AI_SCREEN_MAX_ATTEMPTS: int = 3
+    AI_SCREEN_MIN_CONFIDENCE: float = 0.7         # to label/create alerts from a MATCHED verdict
+    AI_SCREEN_CREATE_ALERTS: bool = True          # create pending alerts the matcher missed
 
     # ── Embedding model ───────────────────────────────────────────────────────
     # all-mpnet-base-v2: 768-dim, CPU-friendly, strong technical language understanding
@@ -100,6 +137,9 @@ class Settings(BaseSettings):
     SMTP_TENANT_ID:     str = ""
     SMTP_CLIENT_ID:     str = ""
     SMTP_CLIENT_SECRET: str = ""
+    # Safety switch: when set, ALL outgoing mail goes only to these addresses
+    # (comma separated). Use while testing so clients are never emailed.
+    EMAIL_REDIRECT_TO: str = ""
 
     class Config:
         env_file = ".env"

@@ -23,6 +23,38 @@ const INIT_CVE = {
   direct_client_id: '', direct_asset_name: '',
 };
 
+// Scheduled AI screening (cheap model, every 3h) result for a CVE
+function AIScreenTag({ cve }) {
+  if (!cve.ai_screened_at) return <Tag color={T.muted}>AI screen: queued</Tag>;
+  if (cve.ai_screen_result?.skipped === 'excluded') return <Tag color={T.muted}>AI screen: excluded ({cve.ai_screen_result.keyword})</Tag>;
+  const matches = cve.ai_screen_result?.matches || [];
+  const hits = matches.filter(m => m.verdict === 'MATCHED').length;
+  if (hits) return <Tag color={T.orange}>AI screen: {hits} asset match{hits > 1 ? 'es' : ''}</Tag>;
+  if (matches.length) return <Tag color={T.yellow}>AI screen: uncertain</Tag>;
+  return <Tag color={T.green}>AI screen: no client match</Tag>;
+}
+
+function AIScreenMatches({ cve }) {
+  const matches = cve.ai_screen_result?.matches || [];
+  if (!cve.ai_screened_at) return null;
+  return (
+    <div style={{ margin: '8px 0 10px' }}>
+      <SmallMuted>
+        {cve.ai_screen_result?.skipped === 'excluded'
+          ? `AI screening skipped: matches exclusion keyword '${cve.ai_screen_result.keyword}'`
+          : cve.ai_screen_result?.candidates === 0
+            ? 'AI screening: no related client asset, so no AI call was needed'
+            : `AI screening (${cve.ai_screen_model || 'model'}): ${matches.length ? '' : 'no client asset affected'}`}
+      </SmallMuted>
+      {matches.map((m, i) => (
+        <div key={i} style={{ fontFamily: T.head, fontSize: 12, color: T.subtle, marginTop: 4 }}>
+          <b style={{ color: m.verdict === 'MATCHED' ? T.orange : T.yellow }}>{m.verdict}</b> {Math.round((m.confidence || 0) * 100)}% · {m.asset_name} ({(m.clients || []).join(', ')}) — {m.reason}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function SmallMuted({ children }) {
   return <span style={{ fontFamily: T.mono, fontSize: 10, color: T.muted }}>{children}</span>;
 }
@@ -942,11 +974,11 @@ export function Feed({ toast, isAdmin }) {
           return <Card key={c.id} glow={c.severity === 'CRITICAL' ? T.redGlow : undefined}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
               <div style={{ flex: 1, minWidth: 0 }}>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 7 }}><Badge sev={c.severity} /><Tag color={T.red}>{c.cve_ids}</Tag>{c.is_kev && <Tag color={T.red}>KEV</Tag>}{c.cvss_score && <Tag>CVSS {c.cvss_score}</Tag>}{c.epss_score && <Tag color={T.yellow}>EPSS {(c.epss_score * 100).toFixed(1)}%</Tag>}<Tag>{c.source}</Tag></div>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 7 }}><Badge sev={c.severity} /><Tag color={T.red}>{c.cve_ids}</Tag>{c.is_kev && <Tag color={T.red}>KEV</Tag>}{c.cvss_score && <Tag>CVSS {c.cvss_score}</Tag>}{c.epss_score && <Tag color={T.yellow}>EPSS {(c.epss_score * 100).toFixed(1)}%</Tag>}<Tag>{c.source}</Tag><AIScreenTag cve={c} /></div>
                 <div style={{ fontFamily: T.head, fontWeight: 600, fontSize: 14, color: T.text, marginBottom: 6 }}>{c.title}</div>
                 <div style={{ marginBottom: 8 }}><PriorityBar score={c.priority_score} /></div>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>{(c.affected_products || []).slice(0, 6).map(p => <Tag key={p}>{p}</Tag>)}</div>
-                {isExp && <div style={{ marginTop: 14, paddingTop: 14, borderTop: `1px solid ${T.border}` }}>{c.description && <div style={{ fontFamily: T.head, fontSize: 12, color: T.subtle, lineHeight: 1.65, marginBottom: 10 }}>{c.description}</div>}<div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>{c.attack_vector && <KV label="Attack Vector" value={c.attack_vector} />}{c.attack_complexity && <KV label="Complexity" value={c.attack_complexity} />}{c.epss_percentile && <KV label="EPSS Percentile" value={`${(c.epss_percentile * 100).toFixed(1)}th percentile`} />}</div>{(c.refs || []).slice(0, 10).map(r => <a key={r} href={r} target="_blank" rel="noreferrer" style={{ display: 'block', fontFamily: T.mono, fontSize: 10, color: T.blue, wordBreak: 'break-all', marginBottom: 3 }}>{r}</a>)}</div>}
+                {isExp && <div style={{ marginTop: 14, paddingTop: 14, borderTop: `1px solid ${T.border}` }}>{c.description && <div style={{ fontFamily: T.head, fontSize: 12, color: T.subtle, lineHeight: 1.65, marginBottom: 10 }}>{c.description}</div>}<div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>{c.attack_vector && <KV label="Attack Vector" value={c.attack_vector} />}{c.attack_complexity && <KV label="Complexity" value={c.attack_complexity} />}{c.epss_percentile && <KV label="EPSS Percentile" value={`${(c.epss_percentile * 100).toFixed(1)}th percentile`} />}</div><AIScreenMatches cve={c} />{(c.refs || []).slice(0, 10).map(r => <a key={r} href={r} target="_blank" rel="noreferrer" style={{ display: 'block', fontFamily: T.mono, fontSize: 10, color: T.blue, wordBreak: 'break-all', marginBottom: 3 }}>{r}</a>)}</div>}
               </div>
               <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
                 <Btn sm onClick={() => setExpanded(e => ({ ...e, [c.id]: !e[c.id] }))}>{isExp ? '▲' : 'Details'}</Btn>

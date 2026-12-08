@@ -28,6 +28,7 @@ from models import schemas as S
 from services.ingestion.normalizer import NormalizedCVE, upsert_cves
 from services.reporting.rag_store import add_sample_report
 from workers.tasks import (
+    ai_screen_cves_task,
     embed_assets_task,
     generate_report_task,
     poll_cisa_task,
@@ -58,6 +59,16 @@ def _append_note(existing: Optional[str], new_note: str) -> str:
 
 def _get_optional_attr(obj, attr: str, default=None):
     return getattr(obj, attr, default)
+
+
+# Verdicts that count as a passed AI verification. Compare exactly: a substring
+# test ("MATCH" in verdict) also accepted NOT_MATCHED and let rejected matches
+# through the approval guardrail.
+_PASSING_VERDICTS = {"MATCHED", "APPROVED"}
+
+
+def _verdict_passes(verdict: Optional[str]) -> bool:
+    return (verdict or "").strip().upper() in _PASSING_VERDICTS
 
 
 _SEV_RANK = case(
@@ -168,8 +179,41 @@ async def delete_client(
     if not client:
         raise HTTPException(404, "Client not found")
 
+    # Collect generated report files first so they can be removed from disk
+    # once the DB rows are gone (alerts/reports cascade at the DB level).
+    report_paths = (await db.execute(
+        select(M.Report.pdf_path).where(M.Report.client_id == client_id)
+    )).scalars().all()
+
+    client_name = client.name
     await db.delete(client)
     await db.commit()
+
+    removed = _remove_report_files(report_paths)
+    logger.info(
+        "[Clients] Deleted client %s (%s) with its assets, alerts and reports; %d report file(s) removed",
+        client_name, client_id, removed,
+    )
+
+
+def _remove_report_files(paths) -> int:
+    """Delete generated report files, only if they live inside REPORT_OUTPUT_DIR."""
+    base = os.path.realpath(settings.REPORT_OUTPUT_DIR)
+    removed = 0
+    for path in paths or []:
+        if not path:
+            continue
+        real = os.path.realpath(path)
+        if not real.startswith(base + os.sep):
+            continue
+        try:
+            os.remove(real)
+            removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning("Could not remove report file %s: %s", real, e)
+    return removed
 
 
 @clients_router.put("/{client_id}/assets", response_model=S.ClientOut)
@@ -736,8 +780,13 @@ async def delete_cve(
     if not cve:
         raise HTTPException(404, "CVE not found")
 
+    report_paths = (await db.execute(
+        select(M.Report.pdf_path).where(M.Report.cve_id == cve_id)
+    )).scalars().all()
+
     await db.delete(cve)
     await db.commit()
+    _remove_report_files(report_paths)
 
 
 @cves_router.post("/poll/{source}")
@@ -1169,8 +1218,7 @@ async def bulk_approve_alerts(
             skipped.append({"id": alert_id, "reason": f"Score {score * 100:.0f}% < 95%"})
             continue
 
-        verdict = (alert.ai_verdict or "").upper()
-        if "APPROVE" not in verdict and "MATCH" not in verdict:
+        if not _verdict_passes(alert.ai_verdict):
             skipped.append({"id": alert_id, "reason": "AI verification not passed"})
             continue
 
@@ -1314,8 +1362,10 @@ async def bulk_verify_alerts(
     for i, d in enumerate(eligible):
         result = raw[i]
         alert = alert_objects[d["id"]]
+        # verify_cve_asset_match always returns an "error" key (None on success),
+        # so test its value, not its presence.
         if result.get("error"):
-            results_summary.append({"id": d["id"], "verdict": "ERROR", "reason": result["error"]})
+            results_summary.append({"id": d["id"], "verdict": "ERROR", "reason": result.get("error")})
             continue
         verdict = result.get("verdict")
         confidence = result.get("confidence")
@@ -1394,8 +1444,7 @@ async def action_alert(
         is_ai_asset_match = alert.match_method == "ai_asset_match"
         if score < 0.95 and not is_ai_asset_match:
             raise HTTPException(400, f"Cannot approve: match score is {score * 100:.0f}%. Reports require >= 95% match confidence.")
-        verdict = (alert.ai_verdict or "").upper()
-        if "APPROVE" not in verdict and "MATCH" not in verdict:
+        if not _verdict_passes(alert.ai_verdict):
             raise HTTPException(400, "Cannot approve: AI verification has not passed. Click 'AI Verify' first and ensure the verdict is MATCHED.")
 
         # All guards passed — now write and queue.
@@ -1408,7 +1457,10 @@ async def action_alert(
 
         task = generate_report_task.delay(alert_id)
         task_id = task.id
-        logger.info("[API] Report queued alert=%s task=%s score=%.2f verdict=%s", alert_id, task_id, score, verdict)
+        logger.info(
+            "[API] Report queued alert=%s task=%s score=%.2f verdict=%s",
+            alert_id, task_id, _safe_score(alert.match_score), alert.ai_verdict,
+        )
 
     else:
         # rejected / pending (restore) — no guardrails, commit immediately.
@@ -1466,7 +1518,8 @@ async def override_approve_alert(
 
     # Guard: override only valid when AI verdict is non-positive
     verdict = (alert.ai_verdict or "").upper()
-    if "APPROVE" in verdict or "MATCH" in verdict:
+    # Exact compare: "MATCH" in "NOT_MATCHED" used to block overriding NOT_MATCHED alerts.
+    if _verdict_passes(verdict):
         raise HTTPException(
             400,
             "Override not needed: AI verdict is already positive. Use the normal Approve action.",
@@ -1563,6 +1616,9 @@ async def ai_verify_alert(
         match_method=alert.match_method or "",
         match_score=score,
     )
+
+    if result.get("error"):
+        raise HTTPException(502, f"AI verification failed: {result.get('reason') or result.get('error')}")
 
     verdict = result.get("verdict")
     confidence = result.get("confidence")
@@ -1970,7 +2026,7 @@ async def broadcast_report(
         pclient = q2.scalar_one_or_none()
         if not pclient:
             raise HTTPException(404, f"Preview client {preview_for!r} not found")
-        html = _build_email_html(data, new_alert_number, pclient.name)
+        html = _build_email_html(data, new_alert_number, pclient.name, trusted_html=True)
         return {
             "preview":      True,
             "alert_number": new_alert_number,
@@ -2013,7 +2069,7 @@ async def broadcast_report(
     results = []
 
     for target in targets:
-        client_html = _build_email_html(data, new_alert_number, target["client_name"])
+        client_html = _build_email_html(data, new_alert_number, target["client_name"], trusted_html=True)
         try:
             await loop.run_in_executor(
                 None,
@@ -2110,6 +2166,9 @@ def _graph_send_mail(
     if attachments:
         message["attachments"] = attachments
 
+    from core.mail_guard import guard_graph_message
+    guard_graph_message(message)
+
     url = f"https://graph.microsoft.com/v1.0/users/{settings.SMTP_USER}/sendMail"
     req = urllib.request.Request(
         url,
@@ -2118,7 +2177,7 @@ def _graph_send_mail(
         method="POST",
     )
     try:
-        urllib.request.urlopen(req)
+        urllib.request.urlopen(req, timeout=60)
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"Graph API error {e.code}: {e.read().decode()}")
 
@@ -2148,7 +2207,7 @@ def _send_report_email(report: M.Report) -> None:
     _graph_send_mail(token, to_recipients, cc_recipients, subject, html_body)
     logger.info("[Email] Report %s sent to %s", report.alert_number, client_email)
 
-def _build_email_html(data: dict, alert_number: str, client_name: str) -> str:
+def _build_email_html(data: dict, alert_number: str, client_name: str, trusted_html: bool = False) -> str:
     import base64, pathlib as _pl, re
     from datetime import datetime
 
@@ -2198,14 +2257,14 @@ def _build_email_html(data: dict, alert_number: str, client_name: str) -> str:
         filtered = [i for i in items.values() if i]
         if not filtered:
             return "—"
-        lis = "".join(f'<li style="margin-bottom:6px;">{item}</li>' for item in filtered)
+        lis = "".join(f'<li style="margin-bottom:6px;">{escape(str(item))}</li>' for item in filtered)
         return f'<ul style="margin:0; padding-left:18px;">{lis}</ul>'
 
     def make_ol(items):
         filtered = [i for i in items.values() if i]
         if not filtered:
             return "—"
-        lis = "".join(f'<li style="margin-bottom:7px;">{item}</li>' for item in filtered)
+        lis = "".join(f'<li style="margin-bottom:7px;">{escape(str(item))}</li>' for item in filtered)
         return f'<ol style="margin:0; padding-left:18px;">{lis}</ol>'
 
     # remediation is a single string — split into sentences
@@ -2262,15 +2321,32 @@ def _build_email_html(data: dict, alert_number: str, client_name: str) -> str:
         "{{ORGANIZATION_NAME}}":       "Millennium IT ESP",
     }
 
+    # Report fields come from LLM output and CVE feed text: escape them so
+    # feed-supplied markup can't inject HTML/links into client emails.
+    # trusted_html=True is only for analyst-authored content (the broadcast
+    # endpoint builds its own HTML lists/links); never for LLM/feed data.
+    raw_html = {"{{LOGO_SRC}}", "{{IMPACT_LIST}}", "{{REMEDIATION_LIST}}"}
+    if trusted_html:
+        raw_html |= {"{{MONITORING_GUIDANCE}}", "{{REFERENCE_1}}", "{{REFERENCE_2}}",
+                     "{{REFERENCE_3}}", "{{REFERENCE_4}}"}
     for placeholder, value in replacements.items():
-        template = template.replace(placeholder, value if value else "")
+        value = value if value else ""
+        if placeholder not in raw_html:
+            value = escape(str(value))
+        template = template.replace(placeholder, value)
 
     return template
 
+samples_router = APIRouter(prefix="/sample-reports", tags=["Sample Reports"])
+
+
+@samples_router.get("")
 async def get_sample_reports(
     _: M.User = Depends(require_reader),
     db: AsyncSession = Depends(get_db),
 ):
+    # This handler existed without a route decorator, so the Sample Reports
+    # page's list call returned 405 and the page always showed empty.
     result = await db.execute(select(M.SampleReport).order_by(desc(M.SampleReport.uploaded_at)))
     reports = result.scalars().all()
 
@@ -2284,9 +2360,6 @@ async def get_sample_reports(
         }
         for report in reports
     ]
-
-
-samples_router = APIRouter(prefix="/sample-reports", tags=["Sample Reports"])
 
 
 @samples_router.post("/upload")
@@ -2664,6 +2737,51 @@ async def backfill_affected_products(
     return {"updated": updated, "skipped": skipped, "total": len(ids_to_process)}
 
 
+@system_router.get("/ai-screen/status")
+async def ai_screen_status(
+    _: M.User = Depends(require_reader),
+    db: AsyncSession = Depends(get_db),
+):
+    """Scheduled AI screening: settings, queue size and the last runs."""
+    from datetime import timedelta
+
+    since = datetime.utcnow() - timedelta(days=settings.AI_SCREEN_LOOKBACK_DAYS)
+    pending = await db.scalar(
+        select(func.count(M.CVE.id)).where(
+            M.CVE.ai_screened_at.is_(None),
+            M.CVE.ai_screen_attempts < settings.AI_SCREEN_MAX_ATTEMPTS,
+            M.CVE.date_added >= since,
+        )
+    ) or 0
+    runs = (await db.execute(
+        select(M.PollLog).where(M.PollLog.source == "ai_screen").order_by(desc(M.PollLog.run_at)).limit(10)
+    )).scalars().all()
+    return {
+        "enabled": settings.AI_SCREEN_ENABLED,
+        "provider": settings.AI_SCREEN_PROVIDER,
+        "model": settings.AI_SCREEN_MODEL if settings.AI_SCREEN_PROVIDER.lower() != "azure"
+                 else (settings.AI_SCREEN_AZURE_DEPLOYMENT or settings.AZURE_OPENAI_DEPLOYMENT),
+        "interval_hours": settings.AI_SCREEN_INTERVAL_HOURS,
+        "lookback_days": settings.AI_SCREEN_LOOKBACK_DAYS,
+        "pending_cves": pending,
+        "runs": [
+            {
+                "run_at": r.run_at.isoformat() + "Z" if r.run_at else None,
+                "cves_screened": r.new_cves, "alerts_created": r.new_alerts,
+                "duration_seconds": r.duration_seconds, "error": r.error,
+            }
+            for r in runs
+        ],
+    }
+
+
+@system_router.post("/ai-screen/run")
+async def ai_screen_run_now(_: M.User = Depends(require_admin)):
+    """Queue a screening run now (same job the 3-hourly schedule runs)."""
+    task = ai_screen_cves_task.delay(force=True)
+    return {"status": "queued", "task_id": task.id}
+
+
 async def _last_poll_time(db: AsyncSession, source: str):
     result = await db.execute(
         select(M.PollLog)
@@ -2710,8 +2828,10 @@ def _build_patch_tuesday_html(subject: str, body_text: str) -> str:
     else:
         logo_src = ""
 
+    from html import escape as _esc
     date_str   = datetime.now().strftime("%B %d, %Y")
-    body_html  = "<br>".join(line for line in body_text.splitlines())
+    body_html  = "<br>".join(_esc(line) for line in body_text.splitlines())
+    subject    = _esc(subject)
     logo_tag   = (
         f'<img src="{logo_src}" alt="Millennium IT ESP" height="40" style="display:block;">'
         if logo_src else ""
