@@ -8,6 +8,7 @@ const NAV_BASE = [
   { id: 'feed',      icon: '◉', label: 'CVE Feed' },
   { id: 'alerts',    icon: '◎', label: 'Alert Queue' },
   { id: 'reports',   icon: '▣', label: 'Reports' },
+  { id: 'schedules', icon: '🗓', label: 'Report Scheduler' },
   { id: 'samples',   icon: '📄', label: 'Sample Reports' },
 ];
 
