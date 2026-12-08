@@ -50,9 +50,15 @@ class Client(Base):
 
     assets: Mapped[List["ClientAsset"]] = relationship(
         "ClientAsset", back_populates="client",
-        cascade="all, delete-orphan", lazy="selectin"
+        cascade="all, delete-orphan", lazy="selectin", passive_deletes=True,
     )
-    alerts: Mapped[List["Alert"]] = relationship("Alert", back_populates="client")
+    # passive_deletes: let PostgreSQL's ON DELETE CASCADE remove alerts/reports.
+    # Without this SQLAlchemy tries to NULL alerts.client_id (NOT NULL) and the
+    # delete fails, which is why deleting a client used to do nothing.
+    alerts: Mapped[List["Alert"]] = relationship(
+        "Alert", back_populates="client",
+        cascade="all, delete-orphan", passive_deletes=True,
+    )
 
 
 class ClientAsset(Base):
@@ -112,7 +118,10 @@ class CVE(Base):
     published_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     date_added: Mapped[datetime] = mapped_column(DateTime, default=now, index=True)
 
-    alerts: Mapped[List["Alert"]] = relationship("Alert", back_populates="cve")
+    alerts: Mapped[List["Alert"]] = relationship(
+        "Alert", back_populates="cve",
+        cascade="all, delete-orphan", passive_deletes=True,
+    )
 
     __table_args__ = (
         Index("ix_cve_severity_date", "severity", "date_added"),
@@ -166,7 +175,10 @@ class Alert(Base):
 
     cve: Mapped["CVE"] = relationship("CVE", back_populates="alerts", lazy="selectin")
     client: Mapped["Client"] = relationship("Client", back_populates="alerts", lazy="selectin")
-    report: Mapped[Optional["Report"]] = relationship("Report", back_populates="alert", uselist=False)
+    report: Mapped[Optional["Report"]] = relationship(
+        "Report", back_populates="alert", uselist=False,
+        cascade="all, delete-orphan", passive_deletes=True,
+    )
 
     __table_args__ = (
         UniqueConstraint("cve_id", "client_id", name="uq_alert_cve_client"),
