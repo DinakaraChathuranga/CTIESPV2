@@ -2025,7 +2025,7 @@ async def broadcast_report(
         pclient = q2.scalar_one_or_none()
         if not pclient:
             raise HTTPException(404, f"Preview client {preview_for!r} not found")
-        html = _build_email_html(data, new_alert_number, pclient.name)
+        html = _build_email_html(data, new_alert_number, pclient.name, trusted_html=True)
         return {
             "preview":      True,
             "alert_number": new_alert_number,
@@ -2068,7 +2068,7 @@ async def broadcast_report(
     results = []
 
     for target in targets:
-        client_html = _build_email_html(data, new_alert_number, target["client_name"])
+        client_html = _build_email_html(data, new_alert_number, target["client_name"], trusted_html=True)
         try:
             await loop.run_in_executor(
                 None,
@@ -2203,7 +2203,7 @@ def _send_report_email(report: M.Report) -> None:
     _graph_send_mail(token, to_recipients, cc_recipients, subject, html_body)
     logger.info("[Email] Report %s sent to %s", report.alert_number, client_email)
 
-def _build_email_html(data: dict, alert_number: str, client_name: str) -> str:
+def _build_email_html(data: dict, alert_number: str, client_name: str, trusted_html: bool = False) -> str:
     import base64, pathlib as _pl, re
     from datetime import datetime
 
@@ -2319,7 +2319,12 @@ def _build_email_html(data: dict, alert_number: str, client_name: str) -> str:
 
     # Report fields come from LLM output and CVE feed text: escape them so
     # feed-supplied markup can't inject HTML/links into client emails.
+    # trusted_html=True is only for analyst-authored content (the broadcast
+    # endpoint builds its own HTML lists/links); never for LLM/feed data.
     raw_html = {"{{LOGO_SRC}}", "{{IMPACT_LIST}}", "{{REMEDIATION_LIST}}"}
+    if trusted_html:
+        raw_html |= {"{{MONITORING_GUIDANCE}}", "{{REFERENCE_1}}", "{{REFERENCE_2}}",
+                     "{{REFERENCE_3}}", "{{REFERENCE_4}}"}
     for placeholder, value in replacements.items():
         value = value if value else ""
         if placeholder not in raw_html:
@@ -2774,8 +2779,10 @@ def _build_patch_tuesday_html(subject: str, body_text: str) -> str:
     else:
         logo_src = ""
 
+    from html import escape as _esc
     date_str   = datetime.now().strftime("%B %d, %Y")
-    body_html  = "<br>".join(line for line in body_text.splitlines())
+    body_html  = "<br>".join(_esc(line) for line in body_text.splitlines())
+    subject    = _esc(subject)
     logo_tag   = (
         f'<img src="{logo_src}" alt="Millennium IT ESP" height="40" style="display:block;">'
         if logo_src else ""
