@@ -181,3 +181,31 @@ export const patchTuesdayAPI = {
   history: (limit = 50) => http.get('/patch-tuesday/sends', { params: { limit } }),
 };
 
+
+// ── Custom Report Scheduler API ──────────────────────────────────────────────
+export const schedulesAPI = {
+  list:   ()             => http.get('/report-schedules'),
+  get:    (id)           => http.get(`/report-schedules/${id}`),
+  create: (data)         => http.post('/report-schedules', data),
+  update: (id, data)     => http.put(`/report-schedules/${id}`, data),
+  delete: (id)           => http.delete(`/report-schedules/${id}`),
+  runs:   (id)           => http.get(`/report-schedules/${id}/runs`),
+  test:   (id, recipients) => http.post(`/report-schedules/${id}/test`, { recipients }, { timeout: 120000 }),
+  previewHtml: (id)      => http.get(`/report-schedules/${id}/preview`, { params: { format: 'html' }, responseType: 'text' }),
+  downloadCsv: async (id) => {
+    const token = localStorage.getItem('cti_token');
+    const res = await fetch(`/api/report-schedules/${id}/preview?format=csv`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
+    const blob = await res.blob();
+    let filename = 'cti-report.csv';
+    const m = (res.headers.get('content-disposition') || '').match(/filename="?([^";\n]+)"?/);
+    if (m) filename = m[1];
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  },
+};
