@@ -59,7 +59,10 @@ async def get_recipients(db: AsyncSession, category: Category) -> list[Notificat
 
 
 def _build_html(subject: str, message: str, category: Category) -> str:
-    label = CATEGORY_LABEL.get(category, category)
+    from html import escape
+    label = escape(CATEGORY_LABEL.get(category, category))
+    subject = escape(subject)
+    message = escape(message)
     return f"""\
 <!DOCTYPE html><html><body style="margin:0;padding:0;background:#f4f6f8;font-family:Arial,sans-serif;">
 <table width="100%" cellspacing="0" cellpadding="0" style="background:#f4f6f8;padding:24px 0;">

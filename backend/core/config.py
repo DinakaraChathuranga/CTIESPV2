@@ -20,12 +20,17 @@ class Settings(BaseSettings):
     @classmethod
     def warn_default_secret(cls, v):
         import logging
-        if v == "change-this-to-a-random-secret-in-production":
+        import secrets
+        if not v or v == "change-this-to-a-random-secret-in-production":
+            # The default secret is public (it's in this repo), so anyone could
+            # forge an admin token with it. Use a random per-process secret
+            # instead: users are logged out on restart until JWT_SECRET is set.
             logging.getLogger(__name__).warning(
-                "SECURITY WARNING: JWT_SECRET is using the default value. "
-                "Set a strong random secret in your .env file before going to production. "
+                "SECURITY WARNING: JWT_SECRET is not set. Using a random secret for this process; "
+                "sessions will not survive a restart. Set JWT_SECRET in .env. "
                 "Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\""
             )
+            return secrets.token_hex(32)
         return v
 
     # ── Database ──────────────────────────────────────────────────────────────
