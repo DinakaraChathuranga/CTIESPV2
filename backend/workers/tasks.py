@@ -534,7 +534,13 @@ def auto_process_alert_task(self, alert_id: str):
 
             ms_product = _ms_product_match(cve)
             hold_reason = None
-            if _is_windows_cve(cve):
+            from services.matching.exclusions import load_exclusions
+            _excl = await load_exclusions(db)
+            _excl_hit = _excl.cve_hit(cve) or next(
+                (k for k in map(_excl.asset_hit, alert.matched_assets or []) if k), None)
+            if _excl_hit:
+                hold_reason = f"Excluded keyword '{_excl_hit}'"
+            elif _is_windows_cve(cve):
                 hold_reason = "Windows-related"
             elif ms_product:
                 hold_reason = f"Microsoft {ms_product}"
