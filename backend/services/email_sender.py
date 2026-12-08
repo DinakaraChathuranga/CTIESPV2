@@ -63,6 +63,13 @@ def send_email(
         raise ValueError("No recipients")
     attachments = attachments or []
 
+    from core.mail_guard import redirect_targets
+    targets = redirect_targets()
+    if targets:  # testing safety switch: never reach real recipients
+        logger.warning("[EMAIL REDIRECT] %s -> %s : %s", to_list + cc_list, targets, subject[:200])
+        subject = f"[REDIRECTED from {', '.join(to_list + cc_list)}] {subject}"
+        to_list, cc_list = targets, []
+
     if graph_configured():
         _send_graph(to_list, cc_list, subject, html, attachments)
         return "graph"

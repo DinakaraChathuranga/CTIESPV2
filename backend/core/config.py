@@ -128,6 +128,9 @@ class Settings(BaseSettings):
     SMTP_TENANT_ID:     str = ""
     SMTP_CLIENT_ID:     str = ""
     SMTP_CLIENT_SECRET: str = ""
+    # Safety switch: when set, ALL outgoing mail goes only to these addresses
+    # (comma separated). Use while testing so clients are never emailed.
+    EMAIL_REDIRECT_TO: str = ""
 
     class Config:
         env_file = ".env"
