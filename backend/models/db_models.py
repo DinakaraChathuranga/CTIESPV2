@@ -364,3 +364,23 @@ class ReportScheduleRun(Base):
     error: Mapped[Optional[str]] = mapped_column(Text)
 
     schedule: Mapped["ReportSchedule"] = relationship("ReportSchedule", back_populates="runs")
+
+
+# ─── Match exclusions ─────────────────────────────────────────────────────────
+
+class MatchExclusion(Base):
+    """Keyword / product name ignored by all automatic matching.
+
+    A CVE whose affected products, CPE vendor/product or title contain the
+    keyword is skipped by local matching, AI screening and the auto-pipeline.
+    A client asset whose name contains the keyword is left out of automatic
+    matching too. Managed from the UI (Settings > Match exclusions).
+    """
+    __tablename__ = "match_exclusions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    keyword: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    note: Mapped[Optional[str]] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    created_by: Mapped[Optional[str]] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)

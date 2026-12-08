@@ -26,6 +26,7 @@ const INIT_CVE = {
 // Scheduled AI screening (cheap model, every 3h) result for a CVE
 function AIScreenTag({ cve }) {
   if (!cve.ai_screened_at) return <Tag color={T.muted}>AI screen: queued</Tag>;
+  if (cve.ai_screen_result?.skipped === 'excluded') return <Tag color={T.muted}>AI screen: excluded ({cve.ai_screen_result.keyword})</Tag>;
   const matches = cve.ai_screen_result?.matches || [];
   const hits = matches.filter(m => m.verdict === 'MATCHED').length;
   if (hits) return <Tag color={T.orange}>AI screen: {hits} asset match{hits > 1 ? 'es' : ''}</Tag>;
@@ -38,7 +39,13 @@ function AIScreenMatches({ cve }) {
   if (!cve.ai_screened_at) return null;
   return (
     <div style={{ margin: '8px 0 10px' }}>
-      <SmallMuted>AI screening ({cve.ai_screen_model || 'model'}): {matches.length ? '' : 'no client asset affected'}</SmallMuted>
+      <SmallMuted>
+        {cve.ai_screen_result?.skipped === 'excluded'
+          ? `AI screening skipped: matches exclusion keyword '${cve.ai_screen_result.keyword}'`
+          : cve.ai_screen_result?.candidates === 0
+            ? 'AI screening: no related client asset, so no AI call was needed'
+            : `AI screening (${cve.ai_screen_model || 'model'}): ${matches.length ? '' : 'no client asset affected'}`}
+      </SmallMuted>
       {matches.map((m, i) => (
         <div key={i} style={{ fontFamily: T.head, fontSize: 12, color: T.subtle, marginTop: 4 }}>
           <b style={{ color: m.verdict === 'MATCHED' ? T.orange : T.yellow }}>{m.verdict}</b> {Math.round((m.confidence || 0) * 100)}% · {m.asset_name} ({(m.clients || []).join(', ')}) — {m.reason}

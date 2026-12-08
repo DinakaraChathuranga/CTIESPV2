@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
 from models.db_models import Client, ClientAsset, CVE
+from services.matching.exclusions import load_exclusions
 from services.matching.semantic_matcher import (
     MatchResult,
     normalize_product,
@@ -530,6 +531,13 @@ async def match_cve_to_clients(
     """
     threshold = settings.SEMANTIC_MATCH_THRESHOLD
 
+    # Global match exclusions (UI: Match exclusions): skip the CVE entirely.
+    exclusions = await load_exclusions(db)
+    hit = exclusions.cve_hit(cve)
+    if hit:
+        logger.info("[Match] CVE %s skipped: matches exclusion keyword '%s'", cve.cve_ids, hit)
+        return []
+
     result = await db.execute(
         select(Client).where(Client.assets.any())
     )
@@ -558,6 +566,7 @@ async def match_cve_to_clients(
         if not assets:
             continue
 
+        assets = [a for a in assets if not exclusions.asset_hit(a.asset_name)]
         asset_names = [asset.asset_name for asset in assets if asset.asset_name and not asset.excluded]
 
         # Client-level coarse pre-filter.
@@ -723,6 +732,10 @@ async def collect_borderline_candidates(
     if not cve_products:
         return []
 
+    exclusions = await load_exclusions(db)
+    if exclusions.cve_hit(cve):
+        return []
+
     product_texts = [
         normalize_product(p) for p in cve_products if p and p.strip()
     ]
@@ -751,6 +764,7 @@ async def collect_borderline_candidates(
         if not assets:
             continue
 
+        assets = [a for a in assets if not exclusions.asset_hit(a.asset_name)]
         asset_names = [
             a.asset_name for a in assets if a.asset_name and not a.excluded
         ]

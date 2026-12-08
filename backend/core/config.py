@@ -75,8 +75,13 @@ class Settings(BaseSettings):
     AI_SCREEN_INTERVAL_HOURS: int = 3
     AI_SCREEN_LOOKBACK_DAYS: int = 3              # don't screen the historic backlog
     AI_SCREEN_MAX_CVES_PER_RUN: int = 200         # cost cap per run
-    AI_SCREEN_CVES_PER_CALL: int = 10
-    AI_SCREEN_ASSETS_PER_CALL: int = 300
+    AI_SCREEN_CVES_PER_CALL: int = 20
+    # Each CVE is sent only with its candidate assets (shared product/vendor
+    # word, same vendor family, or nearest by embedding), not the whole inventory.
+    AI_SCREEN_MAX_CANDIDATES: int = 15
+    AI_SCREEN_SEMANTIC_CANDIDATES: int = 5        # nearest assets by embedding added per CVE (0 = off)
+    AI_SCREEN_SEMANTIC_MIN_SIM: float = 0.45
+    AI_SCREEN_ASSETS_PER_CALL: int = 0            # deprecated, ignored (kept so old .env files still load)
     AI_SCREEN_MAX_ATTEMPTS: int = 3
     AI_SCREEN_MIN_CONFIDENCE: float = 0.7         # to label/create alerts from a MATCHED verdict
     AI_SCREEN_CREATE_ALERTS: bool = True          # create pending alerts the matcher missed

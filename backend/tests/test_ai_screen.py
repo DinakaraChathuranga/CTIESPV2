@@ -21,20 +21,22 @@ class FakeLLM:
         self.calls.append(user)
         if self.fail:
             raise RuntimeError("quota exceeded")
-        inventory = {}
-        for line in user.split("CVEs:")[0].splitlines():
-            if line.startswith("A") and ": " in line:
-                k, v = line.split(": ", 1)
-                inventory[v.strip()] = k.strip()
-        results = []
-        for cve_id in re.findall(r"^- (CVE-[\d-]+)$", user, flags=re.M):
-            hits = self.table.get(cve_id, {})
-            matches = [
-                {"asset": inventory[name], "verdict": v, "confidence": c, "reason": f"{name} affected"}
-                for name, (v, c) in hits.items() if name in inventory
-            ]
-            results.append({"cve": cve_id, "matches": matches})
-        return json.dumps({"results": results}), "fake-model", {"prompt_tokens": 100, "completion_tokens": 10}
+        results, current = [], None
+        for line in user.splitlines():
+            m = re.match(r"^(CVE-[\d-]+) \|", line)
+            if m:
+                current = {"cve": m.group(1), "m": []}
+                results.append(current)
+            elif line.strip().startswith("assets:") and current:
+                inventory = {}
+                for pair in line.split("assets:", 1)[1].split(";"):
+                    if "=" in pair:
+                        k, v = pair.strip().split("=", 1)
+                        inventory[v.strip()] = k.strip()
+                for name, (v, c) in self.table.get(current["cve"], {}).items():
+                    if name in inventory:
+                        current["m"].append({"a": inventory[name], "v": v[0], "c": c, "w": f"{name} affected"})
+        return json.dumps({"r": results}), "fake-model", {"prompt_tokens": 100, "completion_tokens": 10}
 
 
 @pytest.fixture(autouse=True)
@@ -43,7 +45,8 @@ def _cfg(monkeypatch):
     monkeypatch.setattr(settings, "AI_SCREEN_LOOKBACK_DAYS", 3)
     monkeypatch.setattr(settings, "AI_SCREEN_MIN_CONFIDENCE", 0.7)
     monkeypatch.setattr(settings, "AI_SCREEN_CVES_PER_CALL", 10)
-    monkeypatch.setattr(settings, "AI_SCREEN_ASSETS_PER_CALL", 300)
+    monkeypatch.setattr(settings, "AI_SCREEN_MAX_CANDIDATES", 25)
+    monkeypatch.setattr(settings, "AI_SCREEN_SEMANTIC_CANDIDATES", 0)
 
 
 async def test_screens_new_cves_and_creates_missed_alert(db):
@@ -133,16 +136,79 @@ async def test_old_cves_are_not_screened(db):
     assert stats["cves"] == 0 and llm.calls == []
 
 
-async def test_batching_cves_and_asset_chunks(db, monkeypatch):
+async def test_batching_cves(db, monkeypatch):
     monkeypatch.setattr(settings, "AI_SCREEN_CVES_PER_CALL", 2)
-    monkeypatch.setattr(settings, "AI_SCREEN_ASSETS_PER_CALL", 2)
-    await make_client(db, assets=("A one", "B two", "C three"))
+    await make_client(db, assets=("FortiOS", "FortiGate 60F", "Apache Tomcat"))
     for n in range(5):
         await make_cve(db, cve_ids=f"CVE-2026-700{n}")
-    llm = FakeLLM({"CVE-2026-7004": {"C three": ("MATCHED", 0.9)}})
+    llm = FakeLLM({"CVE-2026-7004": {"FortiOS": ("MATCHED", 0.9)}})
     stats = await ai_screen.screen_new_cves(db, llm=llm)
-    # 3 CVE batches x 2 asset chunks
-    assert len(llm.calls) == 6 and stats["screened"] == 5 and stats["alerts_created"] == 1
+    assert len(llm.calls) == 3 and stats["screened"] == 5 and stats["alerts_created"] == 1
+
+
+async def test_only_candidate_assets_are_sent(db):
+    await make_client(db, assets=("FortiOS 7.2", "FortiAnalyzer", "Apache Tomcat", "SAP HANA", "Zoom"))
+    await make_cve(db, cve_ids="CVE-2026-7100", affected_products=["Fortinet FortiOS"])
+    llm = FakeLLM({})
+    await ai_screen.screen_new_cves(db, llm=llm)
+    sent = llm.calls[0]
+    assert "FortiOS 7.2" in sent            # shared product word
+    assert "FortiAnalyzer" in sent          # same vendor family
+    assert "Tomcat" not in sent and "HANA" not in sent and "Zoom" not in sent
+
+
+async def test_cve_without_candidates_is_screened_without_ai_call(db):
+    await make_client(db, assets=("Apache Tomcat",))
+    cve = await make_cve(db, cve_ids="CVE-2026-7200", title="Bug in Acme Widget",
+                         affected_products=["acmesoft widgetpro"])
+    llm = FakeLLM({})
+    stats = await ai_screen.screen_new_cves(db, llm=llm)
+    assert llm.calls == [] and stats["no_candidates"] == 1 and stats["screened"] == 1
+    db.expunge_all()
+    fresh = await db.get(M.CVE, cve.id)
+    assert fresh.ai_screened_at is not None and fresh.ai_screen_result["candidates"] == 0
+
+
+async def test_semantic_neighbours_are_added(db, monkeypatch):
+    monkeypatch.setattr(settings, "AI_SCREEN_SEMANTIC_CANDIDATES", 1)
+    c = await make_client(db, assets=())
+    db.add(M.ClientAsset(client_id=c.id, asset_name="Struts Web Framework", embedding=[1.0] + [0.0] * 767))
+    db.add(M.ClientAsset(client_id=c.id, asset_name="Zoom", embedding=[0.0, 1.0] + [0.0] * 766))
+    await db.commit()
+    await make_cve(db, cve_ids="CVE-2026-7300", affected_products=["apache struts2"])
+    monkeypatch.setattr(ai_screen, "_embed_texts", lambda texts: [[1.0] + [0.0] * 767])
+    llm = FakeLLM({})
+    await ai_screen.screen_new_cves(db, llm=llm)
+    assert "Struts Web Framework" in llm.calls[0] and "Zoom" not in llm.calls[0]
+
+
+async def test_excluded_keyword_skips_cve_and_assets(db):
+    db.add(M.MatchExclusion(keyword="microsoft"))
+    db.add(M.MatchExclusion(keyword="windows"))
+    await db.commit()
+    await make_client(db, assets=("Microsoft Exchange Server", "Windows Server 2019", "FortiOS"))
+    ms = await make_cve(db, cve_ids="CVE-2026-7400", affected_products=["Microsoft Exchange Server"])
+    win = await make_cve(db, cve_ids="CVE-2026-7401", affected_products=[],
+                         cpe_strings=["cpe:2.3:o:microsoft:windows_10:-:*:*:*:*:*:*:*"])
+    await make_cve(db, cve_ids="CVE-2026-7402")  # FortiOS
+    llm = FakeLLM({})
+    stats = await ai_screen.screen_new_cves(db, llm=llm)
+    assert stats["excluded"] == 2 and len(llm.calls) == 1
+    assert "CVE-2026-7400" not in llm.calls[0] and "Exchange" not in llm.calls[0]
+    db.expunge_all()
+    fresh = await db.get(M.CVE, ms.id)
+    assert fresh.ai_screened_at is not None and fresh.ai_screen_result["keyword"] == "microsoft"
+    assert (await db.get(M.CVE, win.id)).ai_screen_result["skipped"] == "excluded"
+
+
+def test_prompt_is_compact():
+    cve = M.CVE(cve_ids="CVE-2026-1", title="T" * 500, description="word " * 400,
+                affected_products=["Fortinet FortiOS"] * 3,
+                cpe_strings=["cpe:2.3:o:fortinet:fortios:7.2.0:*:*:*:*:*:*:*"])
+    refs = [ai_screen.AssetRef(key=f"A{i}", name=f"FortiOS {i}") for i in range(10)]
+    prompt = ai_screen.build_prompt([(cve, refs)])
+    assert len(prompt) < 1000
+    assert prompt.count("Fortinet FortiOS") == 1 and "fortinet fortios 7.2.0" in prompt
 
 
 async def test_excluded_assets_are_not_sent(db):
@@ -157,6 +223,9 @@ async def test_excluded_assets_are_not_sent(db):
 
 
 def test_parse_response_ignores_unknown_assets_and_cves():
+    compact = json.dumps({"r": [{"cve": "CVE-2026-1", "m": [{"a": "A1", "v": "U", "c": 0.5, "w": "x"}]}]})
+    assert ai_screen.parse_response(compact, ["CVE-2026-1"], {"CVE-2026-1": {"A1"}})["CVE-2026-1"][0]["verdict"] == "UNCERTAIN"
+    assert ai_screen.parse_response(compact, ["CVE-2026-1"], {"CVE-2026-1": {"A2"}})["CVE-2026-1"] == []
     raw = json.dumps({"results": [
         {"cve": "cve-2026-1", "matches": [
             {"asset": "A1", "verdict": "MATCHED", "confidence": 2},
