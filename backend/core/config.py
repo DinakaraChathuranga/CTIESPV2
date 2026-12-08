@@ -57,6 +57,8 @@ class Settings(BaseSettings):
     AZURE_OPENAI_API_VERSION: str = "2024-12-01-preview"
     AZURE_OPENAI_DEPLOYMENT:  str = "gpt-4o-CTI"
     AI_ASSET_MATCH_CAP:       int = 30
+    # Per-CVE borderline matching via Azure (see workers.tasks). Off by default.
+    AI_BORDERLINE_ENABLED:    bool = False
 
     # ── Embedding model ───────────────────────────────────────────────────────
     # all-mpnet-base-v2: 768-dim, CPU-friendly, strong technical language understanding

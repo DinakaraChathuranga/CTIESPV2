@@ -126,9 +126,13 @@ async def _run_feed_poll(source: str, poll_fn):
     for aid in auto_alert_ids:
         auto_process_alert_task.delay(aid)
 
-    # Trigger AI borderline matching for each new CVE
-    for cve_id in borderline_cve_ids:
-        ai_borderline_match_task.delay(cve_id)
+    # Trigger AI borderline matching for each new CVE. Off by default: until
+    # the queue fix this task was never consumed (it went to the unused
+    # "celery" queue), and it makes up to AI_ASSET_MATCH_CAP gpt-4o calls per
+    # CVE. The 3-hourly batched AI screening covers the same need more cheaply.
+    if settings.AI_BORDERLINE_ENABLED:
+        for cve_id in borderline_cve_ids:
+            ai_borderline_match_task.delay(cve_id)
 
     duration = time.time() - start
     await _write_poll_log(source, new_cves_total, new_alerts_total, duration, error_msg)

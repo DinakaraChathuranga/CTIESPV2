@@ -89,3 +89,16 @@ def test_default_jwt_secret_is_replaced():
     s = Settings(JWT_SECRET="change-this-to-a-random-secret-in-production")
     assert s.JWT_SECRET != "change-this-to-a-random-secret-in-production"
     assert len(s.JWT_SECRET) == 64
+
+
+def test_all_tasks_land_on_a_consumed_queue():
+    from workers.celery_app import app
+    import workers.tasks  # noqa: F401  (register tasks)
+
+    consumed = {"cti_feeds", "reports", "default"}
+    routes = app.conf.task_routes
+    assert app.conf.task_default_queue in consumed
+    for name in app.tasks:
+        if name.startswith("workers.tasks."):
+            q = routes.get(name, {}).get("queue", app.conf.task_default_queue)
+            assert q in consumed, name
